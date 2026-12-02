@@ -48,9 +48,16 @@ rand = { workspace = true }
 default = []
 full = ["identity"]
 envelope = [
-  "dep:ic_auth_types", "dep:candid", "dep:hex",
-  "dep:http", "dep:base64", "dep:url", "dep:serde_bytes", "dep:serde_cbor",
-  "dep:ic-representation-independent-hash", "dep:ic-certification",
+  "dep:ic_auth_types",
+  "dep:candid",
+  "dep:hex",
+  "dep:http",
+  "dep:base64",
+  "dep:url",
+  "dep:serde_bytes",
+  "dep:serde_cbor",
+  "dep:ic-representation-independent-hash",
+  "dep:ic-certification",
   "dep:ic-verify-bls-signature",
 ]
 # should not include `identity` feature for canister
