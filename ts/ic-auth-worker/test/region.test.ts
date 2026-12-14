@@ -25,6 +25,9 @@ describe('instanceFor', () => {
 			instanceFor(req({ headers: { [EDGE_NAME_HEADER]: 'iad' } }))
 		).toEqual({ name: 'enam', locationHint: 'enam' })
 		expect(
+			instanceFor(req({ headers: { [EDGE_NAME_HEADER]: '  FRA  ' } }))
+		).toEqual({ name: 'weur', locationHint: 'weur' })
+		expect(
 			instanceFor(req({ headers: { [EDGE_NAME_HEADER]: 'DXB' } }))
 		).toEqual({ name: 'me', locationHint: 'me' })
 	})
@@ -42,6 +45,14 @@ describe('instanceFor', () => {
 				req({ cf: { colo: 'FRA' }, headers: { [EDGE_NAME_HEADER]: 'SYD' } })
 			)
 		).toEqual({ name: 'oc', locationHint: 'oc' })
+		expect(
+			instanceFor(
+				req({
+					cf: { colo: 'FRA', continent: 'EU' },
+					headers: { [EDGE_NAME_HEADER]: 'ZZZ' }
+				})
+			)
+		).toEqual({ name: 'default' })
 	})
 
 	it('falls back to the continent for a colo the table has not heard of', () => {

@@ -1,4 +1,4 @@
-use serde::{de::DeserializeOwned, ser};
+use serde::{Deserialize, de::DeserializeOwned, ser};
 use std::io::Write;
 
 /// Serializes a value as CBOR into a new `Vec<u8>`.
@@ -17,6 +17,17 @@ pub fn cbor_into<T: ?Sized + ser::Serialize, W: Write>(value: &T, w: W) -> Resul
     cbor2::to_writer(value, w).map_err(|err| err.to_string())
 }
 
+/// Deserializes exactly one CBOR item from a byte slice, borrowing from `bytes`
+/// where supported by `T`.
+///
+/// Trailing data after the first CBOR item is rejected.
+pub fn cbor_from_slice_borrowed<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, String> {
+    let mut de = cbor2::de::Deserializer::from_slice(bytes);
+    let value = T::deserialize(&mut de).map_err(|err| err.to_string())?;
+    reject_trailing(de.offset(), bytes.len())?;
+    Ok(value)
+}
+
 /// Deserializes exactly one CBOR item from a byte slice.
 ///
 /// Uses typed `cbor2` deserialization, including support for IC/Candid types
@@ -27,10 +38,7 @@ pub fn cbor_into<T: ?Sized + ser::Serialize, W: Write>(value: &T, w: W) -> Resul
 /// a signed payload carry arbitrary appended bytes without changing the value
 /// it decodes to. Trailing data is therefore rejected here.
 pub fn cbor_from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    let mut de = cbor2::de::Deserializer::from_slice(bytes);
-    let value = T::deserialize(&mut de).map_err(|err| err.to_string())?;
-    reject_trailing(de.offset(), bytes.len())?;
-    Ok(value)
+    cbor_from_slice_borrowed(bytes)
 }
 
 /// Fails when a CBOR item did not consume the whole input slice.

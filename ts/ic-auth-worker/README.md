@@ -107,7 +107,7 @@ The hostname in this example is only a Request URL passed through the service bi
 
 1. A nonempty `x-edge-name` takes precedence; callers should populate it with their incoming `request.cf.colo`, such as `SJC` or `FRA`.
 2. Without that header, the router looks up `request.cf.colo`.
-3. An unknown colo falls back to `request.cf.continent` when available, then to `default`. An unknown nonempty header does not retry the `cf.colo` lookup.
+3. An unknown `cf.colo` falls back to `request.cf.continent` when available, then to `default`. An unknown nonempty `x-edge-name` header resolves directly to `default`.
 
 Colo and continent matching is case-insensitive. Country codes, city names, and arbitrary strings cannot become instance names. The header is a routing hint, not an authentication or authorization signal. Set it from the caller's trusted request metadata rather than forwarding an incoming header blindly.
 

@@ -54,7 +54,7 @@ struct VerifyInput {
     expect_digest: Option<ByteArrayB64<32>>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct VerifyOutput {
     /// Principal derived from the verified envelope public key.
     user: Principal,
@@ -156,11 +156,28 @@ async fn get_information(headers: HeaderMap) -> impl IntoResponse {
     ([(http::header::VARY, "Accept, Content-Type")], response)
 }
 
-// Limit CPU work independently of Tokio's blocking-thread pool size.
-static VERIFY_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
-    Arc::new(Semaphore::new(
-        std::thread::available_parallelism().map_or(1, |n| n.get()),
-    ))
+// Limit CPU work independently of Tokio's blocking-thread pool size, and bound
+// the number of queued verification requests so traffic spikes shed load early
+// instead of buffering unbounded request bodies in memory.
+struct VerifyLimiter {
+    slots: Arc<Semaphore>,
+    in_flight: Arc<Semaphore>,
+}
+
+impl VerifyLimiter {
+    fn new(max_concurrent: usize, max_in_flight: usize) -> Self {
+        let max_concurrent = max_concurrent.max(1);
+        let max_in_flight = max_in_flight.max(max_concurrent);
+        Self {
+            slots: Arc::new(Semaphore::new(max_concurrent)),
+            in_flight: Arc::new(Semaphore::new(max_in_flight)),
+        }
+    }
+}
+
+static VERIFY_LIMITER: LazyLock<VerifyLimiter> = LazyLock::new(|| {
+    let slots = std::thread::available_parallelism().map_or(1, |n| n.get());
+    VerifyLimiter::new(slots, slots.saturating_mul(16).max(16))
 });
 
 type VerifyError = (StatusCode, String);
@@ -170,28 +187,52 @@ async fn post_verify(
     State(certificate_time_offset_ns): State<u128>,
     Content(format, req): Content<VerifyInput>,
 ) -> Response {
-    match verify_with_limit(req, Arc::clone(&VERIFY_SLOTS), certificate_time_offset_ns).await {
+    match verify_with_limit(req, &VERIFY_LIMITER, certificate_time_offset_ns).await {
         Ok(out) => Content(format, out).into_response(),
+        Err((StatusCode::SERVICE_UNAVAILABLE, err)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (http::header::CONTENT_TYPE, "text/plain"),
+                (http::header::RETRY_AFTER, "1"),
+            ],
+            err,
+        )
+            .into_response(),
         Err((status, err)) => text_response(status, err),
     }
 }
 
 async fn verify_with_limit(
     req: VerifyInput,
-    slots: Arc<Semaphore>,
+    limiter: &VerifyLimiter,
     certificate_time_offset_ns: u128,
 ) -> Result<VerifyOutput, VerifyError> {
-    let permit = slots.acquire_owned().await.map_err(|_| {
+    // Reject malformed CBOR and digest mismatches before consuming a queue or CPU slot.
+    let signed_envelope = decode_and_precheck(&req)?;
+
+    let queue_permit = limiter.in_flight.clone().try_acquire_owned().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "verification queue full".to_string(),
+        )
+    })?;
+    let slot_permit = limiter.slots.clone().acquire_owned().await.map_err(|_| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             "verification unavailable".to_string(),
         )
     })?;
     tokio::task::spawn_blocking(move || {
-        // Keep the permit until CPU work finishes, even if the HTTP caller
+        // Keep both permits until CPU work finishes, even if the HTTP caller
         // disconnects and drops its waiting future.
-        let _permit = permit;
-        verify_request(req, certificate_time_offset_ns)
+        let _queue_permit = queue_permit;
+        let _slot_permit = slot_permit;
+        verify_envelope(
+            signed_envelope,
+            req.expect_target,
+            req.expect_digest,
+            certificate_time_offset_ns,
+        )
     })
     .await
     .map_err(|err| {
@@ -203,10 +244,7 @@ async fn verify_with_limit(
     })?
 }
 
-fn verify_request(
-    req: VerifyInput,
-    certificate_time_offset_ns: u128,
-) -> Result<VerifyOutput, VerifyError> {
+fn decode_and_precheck(req: &VerifyInput) -> Result<SignedEnvelope, VerifyError> {
     let signed_envelope: SignedEnvelope =
         cbor_from_slice(req.signed_envelope.as_slice()).map_err(|err| {
             (
@@ -214,12 +252,36 @@ fn verify_request(
                 format!("failed to decode signed_envelope CBOR: {err}"),
             )
         })?;
+    match (signed_envelope.digest.as_ref(), req.expect_digest.as_ref()) {
+        (Some(digest), Some(expect)) if digest.as_slice() != expect.as_slice() => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Content digest does not match".to_string(),
+            ));
+        }
+        (None, None) => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "No content digest provided for verification".to_string(),
+            ));
+        }
+        _ => {}
+    }
+    Ok(signed_envelope)
+}
+
+fn verify_envelope(
+    signed_envelope: SignedEnvelope,
+    expect_target: Option<Principal>,
+    expect_digest: Option<ByteArrayB64<32>>,
+    certificate_time_offset_ns: u128,
+) -> Result<VerifyOutput, VerifyError> {
     // Read time when verification starts, after any wait for a CPU slot.
     let permissions = signed_envelope
         .verify_with_certificate_time_offset(
             unix_ms(),
-            req.expect_target,
-            req.expect_digest.as_ref().map(|d| d.as_slice()),
+            expect_target,
+            expect_digest.as_ref().map(|d| d.as_slice()),
             certificate_time_offset_ns,
         )
         .map_err(|err| (StatusCode::UNAUTHORIZED, err))?;
@@ -554,18 +616,27 @@ mod tests {
     #[tokio::test]
     async fn verification_waits_for_a_slot_without_blocking_the_runtime() {
         use std::time::Duration;
-        let slots = Arc::new(Semaphore::new(1));
-        let held = slots.clone().acquire_owned().await.unwrap();
+        let limiter = VerifyLimiter::new(1, 2);
+        let held_queue = limiter.in_flight.clone().try_acquire_owned().unwrap();
+        let held_slot = limiter.slots.clone().acquire_owned().await.unwrap();
         let (input, user) = signed_verify_input();
         let mut pending = Box::pin(verify_with_limit(
-            input,
-            slots.clone(),
+            input.clone(),
+            &limiter,
             MAX_CERT_TIME_OFFSET_NS,
         ));
         assert!(
             tokio::time::timeout(Duration::from_millis(10), pending.as_mut())
                 .await
                 .is_err()
+        );
+        // Once in-flight capacity is full, additional requests are shed immediately.
+        assert_eq!(
+            verify_with_limit(input, &limiter, MAX_CERT_TIME_OFFSET_NS)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
             get_information(HeaderMap::new())
@@ -574,18 +645,21 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
-        drop(held);
+        drop(held_slot);
+        drop(held_queue);
         assert_eq!(pending.await.unwrap().user, user);
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(limiter.slots.available_permits(), 1);
+        assert_eq!(limiter.in_flight.available_permits(), 2);
         let bad = VerifyInput {
             signed_envelope: vec![0xff].into(),
             expect_target: None,
             expect_digest: None,
         };
         assert!(matches!(
-            verify_with_limit(bad, slots.clone(), MAX_CERT_TIME_OFFSET_NS).await,
+            verify_with_limit(bad, &limiter, MAX_CERT_TIME_OFFSET_NS).await,
             Err((StatusCode::BAD_REQUEST, _))
         ));
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(limiter.slots.available_permits(), 1);
+        assert_eq!(limiter.in_flight.available_permits(), 2);
     }
 }

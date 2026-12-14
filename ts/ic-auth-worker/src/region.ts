@@ -106,10 +106,15 @@ export function instanceFor(req: Request): AuthInstance {
 
 	// The header first: over a service binding it is the only signal there is,
 	// and it names the colo the *user* reached, which is the location worth
-	// serving. `cf.colo` — our own edge — is the fallback for traffic that
-	// arrives here directly.
-	const told = req.headers.get(EDGE_NAME_HEADER)
-	const colo = told || (typeof cf?.colo === 'string' ? cf.colo : '')
+	// serving. An unknown nonempty header resolves to the default instance
+	// rather than falling back to cf.colo / cf.continent.
+	const told = req.headers.get(EDGE_NAME_HEADER)?.trim()
+	if (told) {
+		const region = REGION_BY_COLO.get(told.toUpperCase())
+		return region ? { name: region, locationHint: region } : DEFAULT_INSTANCE
+	}
+
+	const colo = typeof cf?.colo === 'string' ? cf.colo.trim() : ''
 	if (colo) {
 		const region = REGION_BY_COLO.get(colo.toUpperCase())
 		if (region) return { name: region, locationHint: region }
@@ -117,7 +122,7 @@ export function instanceFor(req: Request): AuthInstance {
 
 	const continent = cf?.continent
 	if (typeof continent === 'string') {
-		const region = REGION_BY_CONTINENT.get(continent.toUpperCase())
+		const region = REGION_BY_CONTINENT.get(continent.trim().toUpperCase())
 		if (region) return { name: region, locationHint: region }
 	}
 

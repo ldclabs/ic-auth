@@ -1,7 +1,4 @@
-use base64::{
-    Engine,
-    engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
-};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use candid::{CandidType, Principal};
 use http::header::{AUTHORIZATION, HeaderMap, HeaderName};
 pub use ic_auth_types::DelegationPermissions;
@@ -9,19 +6,51 @@ use ic_auth_types::{
     ByteBufB64, DelegationCompact, SignedDelegation, SignedDelegationCompact, cbor_from_slice,
     deterministic_cbor_into_vec,
 };
-use ic_representation_independent_hash::{Value as HashValue, representation_independent_hash};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::str::FromStr;
 
 #[cfg(feature = "identity")]
 use ic_agent::{Identity, Signature};
 
-use ic_canister_sig_creation::IC_ROOT_PK_DER;
-
-use crate::ic_signature_verification::verify_canister_sig_raw;
 #[cfg(feature = "identity")]
 use crate::sha3_256;
-use crate::{Algorithm, MAX_CERT_TIME_OFFSET_NS, asn1::parse_public_key, verify_basic_sig};
+use crate::{
+    Algorithm, IC_ROOT_PK_DER, MAX_CERT_TIME_OFFSET_NS, asn1::parse_public_key,
+    ic_signature_verification::verify_canister_sig_raw, sha256, signature_cache::SignatureCache,
+    verify_basic_sig,
+};
+
+/// Separates cache entries for non-canister delegation links from BLS/canister entries.
+const DELEGATION_BASIC_CACHE_DOMAIN: &[u8] = b"ic-auth-delegation-basic";
+
+// Precomputed SHA-256 hashes of the four delegation map keys, sorted in
+// ascending lexicographic order as required by IC representation-independent hash:
+//   "targets" (0x26..) < "expiration" (0x2e..) < "permissions" (0x4f..) < "pubkey" (0xb8..).
+const KEY_HASH_TARGETS: [u8; 32] = [
+    0x26, 0xca, 0xfb, 0x94, 0x00, 0x3a, 0x65, 0x48, 0x27, 0xf5, 0x20, 0x47, 0xa9, 0x36, 0x8c, 0x08,
+    0x21, 0xf0, 0x1f, 0x45, 0x12, 0x82, 0x8a, 0x68, 0xf7, 0xbd, 0x4b, 0x44, 0xe6, 0xa0, 0xaf, 0xcf,
+];
+const KEY_HASH_EXPIRATION: [u8; 32] = [
+    0x2e, 0xea, 0x88, 0xac, 0x2b, 0xaa, 0x11, 0xe3, 0xa7, 0x46, 0x81, 0x26, 0x87, 0x96, 0x09, 0x10,
+    0x5e, 0x6d, 0xb7, 0x8f, 0x21, 0x09, 0x78, 0xee, 0x00, 0xbd, 0xdb, 0x13, 0xfc, 0xd8, 0xcc, 0x4c,
+];
+const KEY_HASH_PERMISSIONS: [u8; 32] = [
+    0x4f, 0xe3, 0xcd, 0xd4, 0x04, 0xea, 0x02, 0x90, 0xba, 0xd9, 0x6d, 0x3e, 0x1c, 0xcd, 0x92, 0x97,
+    0x9d, 0x33, 0xac, 0x63, 0xc4, 0xc1, 0x8a, 0xd8, 0x0e, 0x94, 0xd0, 0x45, 0x2c, 0xe4, 0x33, 0x91,
+];
+const KEY_HASH_PUBKEY: [u8; 32] = [
+    0xb8, 0x4b, 0x25, 0x62, 0x8f, 0x80, 0x0e, 0x36, 0x92, 0x58, 0x11, 0xaa, 0x24, 0xaa, 0xf2, 0x8c,
+    0x9f, 0x82, 0x73, 0x33, 0xd2, 0xdf, 0x99, 0x07, 0x62, 0xb5, 0xc3, 0xa8, 0x6e, 0xff, 0x7c, 0x9b,
+];
+const VAL_HASH_QUERIES: [u8; 32] = [
+    0x07, 0x19, 0x3d, 0xf4, 0x00, 0xd4, 0x60, 0xd8, 0xde, 0xa9, 0xe7, 0xbc, 0xd2, 0x61, 0xe9, 0xe4,
+    0x8c, 0xc8, 0x20, 0x36, 0xe8, 0x60, 0x03, 0x13, 0x5c, 0x4d, 0xb6, 0xf0, 0xe2, 0x2b, 0x48, 0xfd,
+];
+const VAL_HASH_ALL: [u8; 32] = [
+    0x5e, 0xf5, 0xef, 0x03, 0x64, 0xb6, 0x93, 0x9c, 0x4c, 0xa6, 0x1f, 0x34, 0xb3, 0x93, 0xf7, 0xb3,
+    0x68, 0xd1, 0xbe, 0x86, 0x19, 0x64, 0x7a, 0xaf, 0x83, 0xd5, 0xb3, 0x95, 0x91, 0x9a, 0xb6, 0x29,
+];
 
 /// The Internet Computer's anonymous principal identifier.
 /// This is used when no authenticated identity is provided.
@@ -244,12 +273,12 @@ impl SignedEnvelope {
         cbor_from_slice(bytes).map_err(|err| format!("failed to decode SignedEnvelope data: {err}"))
     }
 
-    /// Encodes the SignedEnvelope into a base64url string.
+    /// Encodes the SignedEnvelope into an unpadded base64url string.
     ///
     /// # Returns
     /// * `String` - The base64url-encoded representation of the envelope
     pub fn to_base64(&self) -> String {
-        URL_SAFE.encode(self.to_bytes())
+        URL_SAFE_NO_PAD.encode(self.to_bytes())
     }
 
     /// Decodes a SignedEnvelope from a base64url string.
@@ -463,48 +492,20 @@ impl SignedEnvelope {
     /// # Returns
     /// * `Result<(), String>` - Success or an error message
     pub fn to_headers(&self, headers: &mut HeaderMap) -> Result<(), String> {
-        headers.insert(
-            &HEADER_IC_AUTH_PUBKEY,
-            URL_SAFE_NO_PAD
-                .encode(&self.pubkey)
-                .parse()
-                .map_err(|err| format!("insert {HEADER_IC_AUTH_PUBKEY} header failed: {err}"))?,
-        );
-        // The optional headers are cleared when absent from this envelope.
-        // `insert` alone would leave a previous envelope's digest or delegation
-        // behind when the caller reuses a `HeaderMap`, pairing them with the new
-        // public key and signature.
+        insert_b64_header(headers, &HEADER_IC_AUTH_PUBKEY, &self.pubkey)?;
+        // Clear optional headers when absent so reusing a `HeaderMap` never
+        // pairs a previous envelope's digest or delegation with a new signer.
         match &self.digest {
-            Some(digest) => {
-                headers.insert(
-                    &HEADER_IC_AUTH_CONTENT_DIGEST,
-                    URL_SAFE_NO_PAD.encode(digest).parse().map_err(|err| {
-                        format!("insert {HEADER_IC_AUTH_CONTENT_DIGEST} header failed: {err}")
-                    })?,
-                );
-            }
+            Some(digest) => insert_b64_header(headers, &HEADER_IC_AUTH_CONTENT_DIGEST, digest)?,
             None => {
                 headers.remove(&HEADER_IC_AUTH_CONTENT_DIGEST);
             }
         }
-        headers.insert(
-            &HEADER_IC_AUTH_SIGNATURE,
-            URL_SAFE_NO_PAD
-                .encode(&self.signature)
-                .parse()
-                .map_err(|err| format!("insert {HEADER_IC_AUTH_SIGNATURE} header failed: {err}"))?,
-        );
+        insert_b64_header(headers, &HEADER_IC_AUTH_SIGNATURE, &self.signature)?;
         match &self.delegation {
             Some(delegations) => {
-                headers.insert(
-                    &HEADER_IC_AUTH_DELEGATION,
-                    URL_SAFE_NO_PAD
-                        .encode(deterministic_cbor_into_vec(&delegations)?)
-                        .parse()
-                        .map_err(|err| {
-                            format!("insert {HEADER_IC_AUTH_DELEGATION} header failed: {err}")
-                        })?,
-                );
+                let encoded = deterministic_cbor_into_vec(&delegations)?;
+                insert_b64_header(headers, &HEADER_IC_AUTH_DELEGATION, &encoded)?;
             }
             None => {
                 headers.remove(&HEADER_IC_AUTH_DELEGATION);
@@ -512,6 +513,19 @@ impl SignedEnvelope {
         }
         Ok(())
     }
+}
+
+fn insert_b64_header(
+    headers: &mut HeaderMap,
+    name: &HeaderName,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let value = URL_SAFE_NO_PAD
+        .encode(bytes)
+        .parse()
+        .map_err(|err| format!("insert {name} header failed: {err}"))?;
+    headers.insert(name, value);
+    Ok(())
 }
 
 /// Verifies a delegation chain.
@@ -581,16 +595,22 @@ fn verify_delegations<'a>(
     let mut permissions = DelegationPermissions::All;
     for d in delegations {
         check_delegation_expiration(d.delegation.expiration, now_ms)?;
-        if let (Some(targets), Some(target)) = (&d.delegation.targets, &expect_target)
-            && !targets.contains(target)
-        {
-            return Err(format!(
-                "Expected target canister ID '{expect_target:?}' is not in the delegation targets: {targets:?}"
-            ));
+        if let Some(targets) = &d.delegation.targets {
+            if targets.is_empty() {
+                return Err("Delegation targets list is empty".to_string());
+            }
+            if let Some(target) = &expect_target
+                && !targets.contains(target)
+            {
+                return Err(format!(
+                    "Expected target canister ID '{}' is not in the delegation targets: {targets:?}",
+                    target.to_text()
+                ));
+            }
         }
 
         let message = delegation_signed_message(&d.delegation);
-        verify_signature(
+        verify_delegation_signature(
             ic_root_public_key_der,
             last_verified,
             &message,
@@ -605,6 +625,46 @@ fn verify_delegations<'a>(
         last_verified = &d.delegation.pubkey;
     }
     Ok((last_verified, permissions))
+}
+
+/// Verifies a single delegation link, caching non-canister basic signatures in
+/// addition to the canister signature cache.
+fn verify_delegation_signature(
+    ic_root_public_key_der: &[u8],
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    current_time_ns: u128,
+    allowed_certificate_time_offset_ns: u128,
+) -> Result<(), String> {
+    // Only non-canister delegation links are ever stored under this domain, so
+    // a hit guarantees the signature is timeless (no certificate `/time` check).
+    let cache_key = SignatureCache::entry(&[
+        DELEGATION_BASIC_CACHE_DOMAIN,
+        public_key,
+        message,
+        signature,
+    ]);
+    if SignatureCache::global().contains(&cache_key) {
+        return Ok(());
+    }
+
+    let (alg, pk) = parse_public_key(public_key)?;
+    match alg {
+        Algorithm::IcCanisterSignature => verify_canister_sig_raw(
+            message,
+            signature,
+            pk,
+            ic_root_public_key_der,
+            current_time_ns,
+            allowed_certificate_time_offset_ns,
+        ),
+        _ => {
+            verify_basic_sig(alg, pk, message, signature)?;
+            SignatureCache::global().insert(cache_key, 0);
+            Ok(())
+        }
+    }
 }
 
 fn is_delegation_expired(expiration_ns: u64, now_ms: u64) -> bool {
@@ -625,53 +685,55 @@ fn check_delegation_expiration(expiration_ns: u64, now_ms: u64) -> Result<(), St
     Ok(())
 }
 
-/// Builds the domain-separated message whose signature authorizes the delegation.
-///
-/// The hashed map must contain every field the signer put in the delegation,
-/// including `permissions`. `delegation_signature_msg` predates that field and
-/// cannot hash it, so the map is built here to stay byte-identical to
-/// `ic_agent::identity::Delegation::signable`. Leaving `permissions` out would
-/// make it unauthenticated: a `Queries`-only delegation could be rewritten to
-/// `All` without breaking the signature.
-fn delegation_signed_message(delegation: &DelegationCompact) -> Vec<u8> {
-    let mut map: Vec<(String, HashValue)> = Vec::with_capacity(4);
-    map.push((
-        "pubkey".to_string(),
-        HashValue::Bytes(delegation.pubkey.to_vec()),
-    ));
-    map.push((
-        "expiration".to_string(),
-        HashValue::Number(delegation.expiration),
-    ));
+/// Builds the domain-separated message whose signature authorizes the delegation
+/// without heap allocation, staying byte-identical to
+/// `ic_agent::identity::Delegation::signable`.
+fn delegation_signed_message(delegation: &DelegationCompact) -> [u8; 27 + 32] {
+    let mut map_hasher = Sha256::new();
+
+    // 1. "targets" (0x26..)
     if let Some(targets) = &delegation.targets {
-        map.push((
-            "targets".to_string(),
-            HashValue::Array(
-                targets
-                    .iter()
-                    .map(|p| HashValue::Bytes(p.as_slice().to_vec()))
-                    .collect(),
-            ),
-        ));
-    }
-    if let Some(permissions) = &delegation.permissions {
-        // The variant names match the `#[serde(rename = ...)]` on
-        // `DelegationPermissions`, which is what the signer serializes.
-        let permissions = match permissions {
-            DelegationPermissions::Queries => "queries",
-            DelegationPermissions::All => "all",
-        };
-        map.push((
-            "permissions".to_string(),
-            HashValue::String(permissions.to_string()),
-        ));
+        let mut array_hasher = Sha256::new();
+        for p in targets {
+            array_hasher.update(sha256(p.as_slice()));
+        }
+        map_hasher.update(KEY_HASH_TARGETS);
+        map_hasher.update(array_hasher.finalize());
     }
 
-    let msg = representation_independent_hash(&map);
-    let mut message =
-        Vec::with_capacity(IC_REQUEST_AUTH_DELEGATION_DOMAIN_SEPARATOR.len() + msg.len());
-    message.extend_from_slice(IC_REQUEST_AUTH_DELEGATION_DOMAIN_SEPARATOR);
-    message.extend_from_slice(&msg);
+    // 2. "expiration" (0x2e..): unsigned LEB128 of u64 (at most 10 bytes).
+    let mut leb = [0u8; 10];
+    let mut value = delegation.expiration;
+    let mut len = 0;
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        leb[len] = if value == 0 { byte } else { byte | 0x80 };
+        len += 1;
+        if value == 0 {
+            break;
+        }
+    }
+    map_hasher.update(KEY_HASH_EXPIRATION);
+    map_hasher.update(sha256(&leb[..len]));
+
+    // 3. "permissions" (0x4f..)
+    if let Some(permissions) = &delegation.permissions {
+        let val_hash = match permissions {
+            DelegationPermissions::Queries => VAL_HASH_QUERIES,
+            DelegationPermissions::All => VAL_HASH_ALL,
+        };
+        map_hasher.update(KEY_HASH_PERMISSIONS);
+        map_hasher.update(val_hash);
+    }
+
+    // 4. "pubkey" (0xb8..)
+    map_hasher.update(KEY_HASH_PUBKEY);
+    map_hasher.update(sha256(&delegation.pubkey));
+
+    let mut message = [0u8; 27 + 32];
+    message[..27].copy_from_slice(IC_REQUEST_AUTH_DELEGATION_DOMAIN_SEPARATOR);
+    message[27..].copy_from_slice(&map_hasher.finalize());
     message
 }
 
@@ -778,6 +840,7 @@ impl From<SignedEnvelopeFull> for SignedEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CanisterSigPublicKey;
     #[cfg(feature = "identity")]
     use crate::unix_timestamp;
     use crate::user_public_key_from_der;
@@ -792,7 +855,6 @@ mod tests {
         },
     };
     use ic_auth_types::DelegationCompact;
-    use ic_canister_sig_creation::CanisterSigPublicKey;
     #[cfg(feature = "identity")]
     use std::time::Duration;
 
@@ -1257,8 +1319,8 @@ mod tests {
             // The message this crate recomputes must be exactly what the signer
             // signed, or a delegation carrying `permissions` never verifies.
             assert_eq!(
-                delegation_signed_message(&compact),
-                agent.signable(),
+                delegation_signed_message(&compact).as_slice(),
+                agent.signable().as_slice(),
                 "recomputed message diverges from ic-agent for {:?}",
                 compact.permissions
             );
@@ -1431,6 +1493,17 @@ mod tests {
         let other = Principal::from_slice(&[1, 2, 3]);
         let err = envelope.verify(0, Some(other), None).unwrap_err();
         assert!(err.contains("is not in the delegation targets"));
+
+        // An explicit empty target list authorizes no canister, even when
+        // `expect_target` is omitted.
+        let mut empty_targets = envelope;
+        empty_targets.delegation.as_mut().unwrap()[0]
+            .delegation
+            .targets = Some(vec![]);
+        assert_eq!(
+            empty_targets.verify(0, None, None).unwrap_err(),
+            "Delegation targets list is empty"
+        );
     }
 
     #[test]
@@ -1493,14 +1566,10 @@ mod tests {
         use ic_agent::{Identity, identity::BasicIdentity};
         use ic_certification::{Certificate, fork, labeled, leaf};
         use ic_verify_bls_signature::PrivateKey;
-        use spki::{
-            AlgorithmIdentifierRef, ObjectIdentifier, SubjectPublicKeyInfoRef,
-            der::{Encode, asn1::BitStringRef},
-        };
 
         fn tagged<T: Serialize>(value: &T) -> Vec<u8> {
             let mut bytes = vec![0xd9, 0xd9, 0xf7];
-            bytes.extend(serde_cbor::to_vec(value).unwrap());
+            bytes.extend(cbor2::to_vec(value).unwrap());
             bytes
         }
 
@@ -1588,16 +1657,7 @@ mod tests {
                 signature: second_signature.into(),
             },
         ];
-        let raw_key = canister_key.to_raw();
-        let user_pubkey = SubjectPublicKeyInfoRef {
-            algorithm: AlgorithmIdentifierRef {
-                oid: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.56387.1.2"),
-                parameters: None,
-            },
-            subject_public_key: BitStringRef::from_bytes(&raw_key).unwrap(),
-        }
-        .to_der()
-        .unwrap();
+        let user_pubkey = canister_key.to_der();
         let session_pubkey = session.public_key().unwrap();
         verify_delegation_chain(
             &user_pubkey,

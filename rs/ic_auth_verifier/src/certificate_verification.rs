@@ -19,15 +19,25 @@
 //! <https://internetcomputer.org/docs/current/references/ic-interface-spec#certification>
 
 use candid::Principal;
-use ic_canister_sig_creation::{
-    IC_ROOT_PK_DER_PREFIX as DER_PREFIX, IC_ROOT_PK_LENGTH as KEY_LENGTH,
+use ic_auth_types::{cbor_from_slice, cbor_from_slice_borrowed};
+use ic_certification::{
+    Certificate as OwnedCertificate, LookupResult,
+    certificate::{Certificate, Delegation},
+    hash_tree::{HashTreeNode, SubtreeLookupResult},
 };
-use ic_certification::{Certificate, Delegation, LookupResult, SubtreeLookupResult};
 use serde_bytes::ByteBuf;
+use std::{borrow::Cow, sync::Arc};
 
-use crate::signature_cache::SignatureCache;
+use crate::{
+    asn1::{IC_ROOT_PK_DER_PREFIX as DER_PREFIX, IC_ROOT_PK_LENGTH as KEY_LENGTH},
+    signature_cache::{SignatureCache, SubnetDelegationCache, VerifiedSubnet},
+};
 
 pub const IC_STATE_ROOT_DOMAIN_SEPARATOR: &[u8; 14] = b"\x0Dic-state-root";
+
+const BLS_SIG_CACHE_DOMAIN: &[u8] = b"ic-auth-bls-sig";
+const SUBNET_DELEGATION_CACHE_DOMAIN: &[u8] = b"ic-auth-subnet-delegation";
+const DER_KEY_LEN: usize = DER_PREFIX.len() + KEY_LENGTH;
 
 /// Verifies a certificate against `root_public_key`, the DER-encoded IC root
 /// public key.
@@ -37,14 +47,34 @@ pub const IC_STATE_ROOT_DOMAIN_SEPARATOR: &[u8; 14] = b"\x0Dic-state-root";
 /// delegation is itself signed by the root key and covers `canister_id`, and
 /// that the certificate's BLS signature verifies under the resulting key.
 pub fn verify_certificate(
-    certificate: &Certificate,
+    certificate: &OwnedCertificate,
     canister_id: &[u8],
     root_public_key: &[u8],
     current_time_ns: u128,
     allowed_certificate_time_offset_ns: u128,
 ) -> Result<(), String> {
-    verify_certificate_time(
+    verify_certificate_inner(
         certificate,
+        canister_id,
+        root_public_key,
+        current_time_ns,
+        allowed_certificate_time_offset_ns,
+    )
+    .map(|_| ())
+}
+
+/// Verifies a certificate (owned or zero-copy borrowed) and returns its
+/// verified `/time` in nanoseconds.
+pub(crate) fn verify_certificate_inner<S: AsRef<[u8]> + Clone>(
+    certificate: &Certificate<S>,
+    canister_id: &[u8],
+    root_public_key: &[u8],
+    current_time_ns: u128,
+    allowed_certificate_time_offset_ns: u128,
+) -> Result<u128, String> {
+    let cert_time = extract_certificate_time(certificate)?;
+    check_certificate_time(
+        cert_time,
         current_time_ns,
         allowed_certificate_time_offset_ns,
     )?;
@@ -52,71 +82,53 @@ pub fn verify_certificate(
     match &certificate.delegation {
         Some(delegation) => {
             let subnet_key = verify_delegation(delegation, canister_id, root_public_key)?;
-            verify_certificate_signature(certificate, &subnet_key)
+            verify_certificate_signature(certificate, &subnet_key)?;
         }
-        None => verify_certificate_signature(certificate, root_public_key),
+        None => verify_certificate_signature(certificate, root_public_key)?,
     }
+    Ok(cert_time)
 }
 
 /// Verifies the delegation certificate and returns the DER-encoded subnet key
 /// that the delegating certificate must be signed with.
-fn verify_delegation(
-    delegation: &Delegation,
+fn verify_delegation<S: AsRef<[u8]>>(
+    delegation: &Delegation<S>,
     canister_id: &[u8],
     root_public_key: &[u8],
-) -> Result<Vec<u8>, String> {
-    let cert = parse_certificate_cbor(&delegation.certificate)?;
+) -> Result<[u8; DER_KEY_LEN], String> {
+    let subnet_id = delegation.subnet_id.as_ref();
+    let cert_bytes = delegation.certificate.as_ref();
+    let cache_key = SubnetDelegationCache::entry(&[
+        SUBNET_DELEGATION_CACHE_DOMAIN,
+        root_public_key,
+        subnet_id,
+        cert_bytes,
+    ]);
+
+    if let Some(cached) = SubnetDelegationCache::global().get(&cache_key) {
+        let canister_id = Principal::try_from_slice(canister_id)
+            .map_err(|err| format!("invalid canister id: {err}"))?;
+        if !principal_is_within_ranges(&canister_id, &cached.ranges) {
+            return Err(format!(
+                "canister {canister_id} is not in the delegated subnet's canister ranges"
+            ));
+        }
+        return Ok(cached.public_key_der);
+    }
+
+    let cert = parse_certificate_cbor_borrowed(cert_bytes)?;
 
     // A delegation may not itself be delegated: the chain is exactly one hop.
     if cert.delegation.is_some() {
         return Err("certificate has too many delegations".to_string());
     }
 
-    // Only the signature is checked here. A subnet delegation is not reissued
-    // on a regular basis, so its `/time` says nothing about freshness.
-    verify_certificate_signature(&cert, root_public_key)?;
-
     let canister_id = Principal::try_from_slice(canister_id)
         .map_err(|err| format!("invalid canister id: {err}"))?;
 
-    // Current layout: /canister_ranges/<subnet_id>/<range_key>, which splits
-    // one subnet's ranges over several leaves.
-    let canister_ranges_path = ["canister_ranges".as_bytes(), delegation.subnet_id.as_ref()];
-    let canister_ranges: Vec<(Principal, Principal)> =
-        match cert.tree.lookup_subtree(&canister_ranges_path) {
-            SubtreeLookupResult::Found(subnet_tree) => {
-                let mut ranges = Vec::new();
-                for range_key_path in subnet_tree.list_paths() {
-                    let Some(range_key) = range_key_path.first() else {
-                        continue;
-                    };
-                    if let LookupResult::Found(range_data) =
-                        subnet_tree.lookup_path([range_key.as_bytes()])
-                    {
-                        ranges.extend(parse_canister_ranges(range_data)?);
-                    }
-                }
-                ranges
-            }
-            SubtreeLookupResult::Absent | SubtreeLookupResult::Unknown => {
-                // Legacy layout: /subnet/<subnet_id>/canister_ranges.
-                let legacy_path = [
-                    "subnet".as_bytes(),
-                    delegation.subnet_id.as_ref(),
-                    "canister_ranges".as_bytes(),
-                ];
-                match cert.tree.lookup_path(&legacy_path) {
-                    LookupResult::Found(range_data) => parse_canister_ranges(range_data)?,
-                    _ => {
-                        return Err(
-                            "subnet canister id ranges not found in delegation certificate"
-                                .to_string(),
-                        );
-                    }
-                }
-            }
-        };
-
+    // Check cheap tree structure, canister ranges, and subnet public key before
+    // running the expensive BLS pairing check.
+    let canister_ranges = extract_canister_ranges(&cert, subnet_id)?;
     if !principal_is_within_ranges(&canister_id, &canister_ranges) {
         // This subnet is not authorized to answer for this canister.
         return Err(format!(
@@ -124,31 +136,95 @@ fn verify_delegation(
         ));
     }
 
-    let public_key_path = [
-        "subnet".as_bytes(),
-        delegation.subnet_id.as_ref(),
-        "public_key".as_bytes(),
-    ];
+    let public_key_path = ["subnet".as_bytes(), subnet_id, "public_key".as_bytes()];
     let LookupResult::Found(subnet_public_key) = cert.tree.lookup_path(&public_key_path) else {
         return Err("subnet public key not found in delegation certificate".to_string());
     };
+    extract_der(subnet_public_key)?;
+    let subnet_key_der: [u8; DER_KEY_LEN] = subnet_public_key
+        .try_into()
+        .expect("extract_der verified exact DER length");
 
-    Ok(subnet_public_key.to_vec())
+    // Only the signature is checked here. A subnet delegation is not reissued
+    // on a regular basis, so its `/time` says nothing about freshness.
+    verify_certificate_signature(&cert, root_public_key)?;
+
+    SubnetDelegationCache::global().insert(
+        cache_key,
+        VerifiedSubnet {
+            public_key_der: subnet_key_der,
+            ranges: Arc::from(canister_ranges),
+        },
+    );
+
+    Ok(subnet_key_der)
 }
 
-pub(crate) fn verify_certificate_time(
-    certificate: &Certificate,
-    current_time_ns: u128,
-    allowed_certificate_time_offset_ns: u128,
+fn extract_canister_ranges<S: AsRef<[u8]> + Clone>(
+    cert: &Certificate<S>,
+    subnet_id: &[u8],
+) -> Result<Vec<(Principal, Principal)>, String> {
+    // Current layout: /canister_ranges/<subnet_id>/<range_key>, which splits
+    // one subnet's ranges over several leaves.
+    let canister_ranges_path = ["canister_ranges".as_bytes(), subnet_id];
+    match cert.tree.lookup_subtree(&canister_ranges_path) {
+        SubtreeLookupResult::Found(subnet_tree) => {
+            let mut ranges = Vec::new();
+            collect_ranges_from_node(subnet_tree.as_ref(), &mut ranges)?;
+            Ok(ranges)
+        }
+        SubtreeLookupResult::Absent | SubtreeLookupResult::Unknown => {
+            // Legacy layout: /subnet/<subnet_id>/canister_ranges.
+            let legacy_path = ["subnet".as_bytes(), subnet_id, "canister_ranges".as_bytes()];
+            match cert.tree.lookup_path(&legacy_path) {
+                LookupResult::Found(range_data) => parse_canister_ranges(range_data),
+                _ => {
+                    Err("subnet canister id ranges not found in delegation certificate".to_string())
+                }
+            }
+        }
+    }
+}
+
+/// Traverses `/canister_ranges/<subnet_id>` directly without allocating label
+/// paths or performing redundant `lookup_path` walks.
+fn collect_ranges_from_node<S: AsRef<[u8]>>(
+    node: &HashTreeNode<S>,
+    out: &mut Vec<(Principal, Principal)>,
 ) -> Result<(), String> {
+    match node {
+        HashTreeNode::Fork(pair) => {
+            collect_ranges_from_node(&pair.0, out)?;
+            collect_ranges_from_node(&pair.1, out)?;
+        }
+        HashTreeNode::Labeled(_, child) => {
+            if let HashTreeNode::Leaf(range_data) = child.as_ref() {
+                parse_canister_ranges_into(range_data.as_ref(), out)?;
+            }
+        }
+        HashTreeNode::Empty() | HashTreeNode::Pruned(_) | HashTreeNode::Leaf(_) => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_certificate_time<S: AsRef<[u8]>>(
+    certificate: &Certificate<S>,
+) -> Result<u128, String> {
     let LookupResult::Found(encoded_certificate_time) =
         certificate.tree.lookup_path(["time".as_bytes()])
     else {
         return Err("missing time path in certificate tree".to_string());
     };
 
-    let certificate_time = decode_leb128_u128(encoded_certificate_time)
-        .map_err(|err| format!("failed to decode certificate time: {err}"))?;
+    decode_leb128_u128(encoded_certificate_time)
+        .map_err(|err| format!("failed to decode certificate time: {err}"))
+}
+
+pub(crate) fn check_certificate_time(
+    certificate_time: u128,
+    current_time_ns: u128,
+    allowed_certificate_time_offset_ns: u128,
+) -> Result<(), String> {
     let max_certificate_time = current_time_ns.saturating_add(allowed_certificate_time_offset_ns);
     let min_certificate_time = current_time_ns.saturating_sub(allowed_certificate_time_offset_ns);
 
@@ -165,13 +241,30 @@ pub(crate) fn verify_certificate_time(
     Ok(())
 }
 
-fn verify_certificate_signature(certificate: &Certificate, der_key: &[u8]) -> Result<(), String> {
-    let mut msg = Vec::with_capacity(IC_STATE_ROOT_DOMAIN_SEPARATOR.len() + 32);
-    msg.extend_from_slice(IC_STATE_ROOT_DOMAIN_SEPARATOR);
-    msg.extend_from_slice(&certificate.tree.digest());
+#[cfg(test)]
+pub(crate) fn verify_certificate_time<S: AsRef<[u8]>>(
+    certificate: &Certificate<S>,
+    current_time_ns: u128,
+    allowed_certificate_time_offset_ns: u128,
+) -> Result<(), String> {
+    let certificate_time = extract_certificate_time(certificate)?;
+    check_certificate_time(
+        certificate_time,
+        current_time_ns,
+        allowed_certificate_time_offset_ns,
+    )
+}
+
+fn verify_certificate_signature<S: AsRef<[u8]>>(
+    certificate: &Certificate<S>,
+    der_key: &[u8],
+) -> Result<(), String> {
+    let mut msg = [0u8; IC_STATE_ROOT_DOMAIN_SEPARATOR.len() + 32];
+    msg[..IC_STATE_ROOT_DOMAIN_SEPARATOR.len()].copy_from_slice(IC_STATE_ROOT_DOMAIN_SEPARATOR);
+    msg[IC_STATE_ROOT_DOMAIN_SEPARATOR.len()..].copy_from_slice(&certificate.tree.digest());
 
     let public_key = extract_der(der_key)?;
-    verify_bls_signature_cached(public_key, &certificate.signature, &msg)
+    verify_bls_signature_cached(public_key, certificate.signature.as_ref(), &msg)
 }
 
 /// Verifies a BLS signature, short-circuiting on a previously verified triple.
@@ -184,7 +277,7 @@ fn verify_bls_signature_cached(
     signature: &[u8],
     msg: &[u8],
 ) -> Result<(), String> {
-    let entry = SignatureCache::entry(&[public_key, signature, msg]);
+    let entry = SignatureCache::entry(&[BLS_SIG_CACHE_DOMAIN, public_key, signature, msg]);
     if SignatureCache::global().contains(&entry) {
         return Ok(());
     }
@@ -192,16 +285,15 @@ fn verify_bls_signature_cached(
     ic_verify_bls_signature::verify_bls_signature(signature, msg, public_key)
         .map_err(|_| "certificate signature verification failed".to_string())?;
 
-    SignatureCache::global().insert(entry);
+    SignatureCache::global().insert(entry, 0);
     Ok(())
 }
 
 /// Strips the DER prefix from a BLS public key.
 fn extract_der(buf: &[u8]) -> Result<&[u8], String> {
-    let expected_length = DER_PREFIX.len() + KEY_LENGTH;
-    if buf.len() != expected_length {
+    if buf.len() != DER_KEY_LEN {
         return Err(format!(
-            "DER key length mismatch: {}, expected: {expected_length}",
+            "DER key length mismatch: {}, expected: {DER_KEY_LEN}",
             buf.len()
         ));
     }
@@ -212,13 +304,24 @@ fn extract_der(buf: &[u8]) -> Result<&[u8], String> {
 }
 
 /// Parses a certificate from its CBOR encoding.
-pub fn parse_certificate_cbor(certificate_cbor: &[u8]) -> Result<Certificate, String> {
+pub fn parse_certificate_cbor(certificate_cbor: &[u8]) -> Result<OwnedCertificate, String> {
     // 0xd9d9f7 (cf. https://tools.ietf.org/html/rfc7049#section-2.4.5) is the
     // self-describing CBOR tag required to be present by the interface spec.
-    if certificate_cbor.len() < 3 || certificate_cbor[0..3] != [0xd9, 0xd9, 0xf7] {
-        return Err("certificate CBOR doesn't have a self-describing tag".to_string());
-    }
-    serde_cbor::from_slice::<Certificate>(certificate_cbor)
+    let body = certificate_cbor
+        .strip_prefix(&[0xd9, 0xd9, 0xf7])
+        .ok_or_else(|| "certificate CBOR doesn't have a self-describing tag".to_string())?;
+    cbor_from_slice::<OwnedCertificate>(body)
+        .map_err(|e| format!("failed to parse certificate CBOR: {e}"))
+}
+
+/// Zero-copy borrowed parser for internal certificate verification.
+pub(crate) fn parse_certificate_cbor_borrowed(
+    certificate_cbor: &[u8],
+) -> Result<Certificate<Cow<'_, [u8]>>, String> {
+    let body = certificate_cbor
+        .strip_prefix(&[0xd9, 0xd9, 0xf7])
+        .ok_or_else(|| "certificate CBOR doesn't have a self-describing tag".to_string())?;
+    cbor_from_slice_borrowed::<Certificate<Cow<'_, [u8]>>>(body)
         .map_err(|e| format!("failed to parse certificate CBOR: {e}"))
 }
 
@@ -230,20 +333,28 @@ fn principal_is_within_ranges(principal: &Principal, ranges: &[(Principal, Princ
 
 /// Parses a CBOR array of `[start, end]` principal pairs.
 fn parse_canister_ranges(data: &[u8]) -> Result<Vec<(Principal, Principal)>, String> {
-    let ranges: Vec<(ByteBuf, ByteBuf)> = serde_cbor::from_slice(data)
+    let mut out = Vec::new();
+    parse_canister_ranges_into(data, &mut out)?;
+    Ok(out)
+}
+
+fn parse_canister_ranges_into(
+    data: &[u8],
+    out: &mut Vec<(Principal, Principal)>,
+) -> Result<(), String> {
+    let ranges: Vec<(ByteBuf, ByteBuf)> = cbor_from_slice(data)
         .map_err(|err| format!("failed to parse canister ranges CBOR: {err}"))?;
-    ranges
-        .into_iter()
-        .map(|(start, end)| {
-            // `Principal::from_slice` panics on an over-long slice, and this
-            // input is attacker-controlled until the signature checks out.
-            let start = Principal::try_from_slice(&start)
-                .map_err(|err| format!("invalid canister range start: {err}"))?;
-            let end = Principal::try_from_slice(&end)
-                .map_err(|err| format!("invalid canister range end: {err}"))?;
-            Ok((start, end))
-        })
-        .collect()
+    out.reserve(ranges.len());
+    for (start, end) in ranges {
+        // `Principal::from_slice` panics on an over-long slice, and this
+        // input is attacker-controlled until the signature checks out.
+        let start = Principal::try_from_slice(&start)
+            .map_err(|err| format!("invalid canister range start: {err}"))?;
+        let end = Principal::try_from_slice(&end)
+            .map_err(|err| format!("invalid canister range end: {err}"))?;
+        out.push((start, end));
+    }
+    Ok(())
 }
 
 /// Decodes an unsigned LEB128 integer, as the state tree encodes `/time`.
@@ -274,7 +385,7 @@ fn decode_leb128_u128(mut bytes: &[u8]) -> Result<u128, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ic_certification::{HashTree, empty, fork, labeled, leaf};
+    use ic_certification::{Certificate, Delegation, HashTree, empty, fork, labeled, leaf};
     use ic_verify_bls_signature::PrivateKey;
 
     #[test]
@@ -328,7 +439,7 @@ mod tests {
 
     #[test]
     fn canister_ranges_reject_malformed_principals() {
-        let encoded = serde_cbor::to_vec(&vec![(
+        let encoded = cbor2::to_vec(&vec![(
             ByteBuf::from(vec![0u8; 10]),
             ByteBuf::from(vec![0u8; 10]),
         )])
@@ -337,7 +448,7 @@ mod tests {
 
         // A principal is at most 29 bytes; the reference implementation panics
         // on this input instead of reporting an error.
-        let oversized = serde_cbor::to_vec(&vec![(
+        let oversized = cbor2::to_vec(&vec![(
             ByteBuf::from(vec![0u8; 30]),
             ByteBuf::from(vec![0u8; 10]),
         )])
@@ -395,7 +506,7 @@ mod tests {
 
     fn tagged_cbor(certificate: &Certificate) -> Vec<u8> {
         let mut out = vec![0xd9, 0xd9, 0xf7];
-        out.extend(serde_cbor::to_vec(certificate).unwrap());
+        out.extend(cbor2::to_vec(certificate).unwrap());
         out
     }
 
@@ -438,7 +549,7 @@ mod tests {
             ranges: &[(Principal, Principal)],
             legacy_layout: bool,
         ) -> Certificate {
-            let encoded_ranges = serde_cbor::to_vec(
+            let encoded_ranges = cbor2::to_vec(
                 &ranges
                     .iter()
                     .map(|(start, end)| {
@@ -708,7 +819,7 @@ mod tests {
             "certificate CBOR doesn't have a self-describing tag"
         );
         assert!(
-            parse_certificate_cbor(&serde_cbor::to_vec(&certificate).unwrap())
+            parse_certificate_cbor(&cbor2::to_vec(&certificate).unwrap())
                 .unwrap_err()
                 .contains("self-describing tag")
         );

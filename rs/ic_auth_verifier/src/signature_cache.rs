@@ -1,85 +1,107 @@
-//! A small cache of signatures that have already been verified.
+//! Bounded in-process caches of verified signatures and subnet delegations.
 //!
-//! Canister signatures from delegated subnets carry a delegation certificate
-//! that is stable for long stretches. The same public key, signature and
-//! message are re-verified on request after request. A BLS verification is by
-//! far the most expensive step of [`verify_certificate`](crate::verify_certificate),
-//! and inside a canister it is paid for in cycles, so remembering the
-//! successful ones is worth a few kilobytes. The same cache also records whole
-//! canister signatures, which a session presents unchanged on every request.
+//! Canister signatures and delegated sessions present the same delegations and
+//! subnet certificates on request after request. Caching verified outcomes
+//! keeps expensive BLS pairings, CBOR parsing, HashTree hashing, and repeated
+//! delegation checks off the hot path.
 //!
-//! Entries are keyed by a SHA-256 digest of the verification inputs rather than
-//! the inputs themselves, which keeps each entry small and fixed-size.
-//! Eviction is first-in-first-out: an LRU would serve marginally better, but
-//! the working set here is a handful of subnet keys, not a long tail.
+//! - Uses [`RwLock`] so concurrent readers do not block each other on native
+//!   multi-core servers while remaining zero-overhead on `wasm32`.
+//! - Uses a two-generation cache (`current` + `previous`) with promotion on
+//!   hit, keeping hot entries alive without an LRU crate or write locks on the
+//!   common read path.
+//! - Keeps subnet delegation certificates in a dedicated cache so high-churn
+//!   user sessions can never evict the small set of IC subnet keys.
 //!
-//! The module is private on purpose: a hit skips verification entirely, so
-//! only this crate may record entries.
+//! Entries are keyed by a length-prefixed SHA-256 digest of all verification
+//! inputs. The module is private on purpose: a hit skips cryptographic
+//! verification, so only this crate may insert verified records.
 
+use candid::Principal;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashSet, VecDeque},
-    sync::{LazyLock, Mutex},
+    collections::HashMap,
+    sync::{Arc, LazyLock, RwLock},
 };
 
 /// A digest of the inputs of a successful verification.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SignatureCacheEntry([u8; 32]);
 
-/// The process-wide cache.
+/// Verified subnet delegation payload cached independently from user sessions.
+#[derive(Clone, Debug)]
+pub struct VerifiedSubnet {
+    pub public_key_der: [u8; 133],
+    pub ranges: Arc<[(Principal, Principal)]>,
+}
+
+/// Two-generation bounded cache backed by a read-write lock.
 ///
-/// It only ever holds digests of signatures that verified, so a poisoned lock
-/// carries no unsound state and is recovered rather than propagated.
-pub struct SignatureCache {
-    inner: Mutex<Inner>,
-    capacity: usize,
+/// Holds at most `2 * generation_capacity` entries across `current` and
+/// `previous`. Reads in `current` take only a shared read lock. Reads hitting
+/// `previous` best-effort promote the entry into `current` so hot keys survive
+/// generation rotation.
+pub struct BoundedCache<V> {
+    inner: RwLock<Generations<V>>,
+    generation_capacity: usize,
 }
 
-struct Inner {
-    entries: HashSet<SignatureCacheEntry>,
-    order: VecDeque<SignatureCacheEntry>,
+struct Generations<V> {
+    current: HashMap<SignatureCacheEntry, V>,
+    previous: HashMap<SignatureCacheEntry, V>,
 }
 
-static GLOBAL: LazyLock<SignatureCache> = LazyLock::new(SignatureCache::default);
-
-impl Default for SignatureCache {
-    fn default() -> Self {
-        Self::with_capacity(Self::DEFAULT_CAPACITY)
+impl<V> Generations<V> {
+    fn insert_or_rotate(&mut self, entry: SignatureCacheEntry, value: V, capacity: usize) {
+        if self.current.contains_key(&entry) {
+            return;
+        }
+        if self.current.len() >= capacity {
+            self.previous.clear();
+            std::mem::swap(&mut self.current, &mut self.previous);
+        }
+        self.current.insert(entry, value);
     }
 }
 
-impl SignatureCache {
-    /// How many verified signatures to remember.
-    ///
-    /// Each entry costs 32 bytes of digest plus the set and queue overhead, so
-    /// the whole cache stays well under 100 KB. That is deliberately far
-    /// smaller than a server-side cache would be: the point is to hold the few
-    /// subnet delegation keys in play, and a canister pays for every page it
-    /// touches.
-    pub const DEFAULT_CAPACITY: usize = 512;
+/// Process-wide cache of verified signatures (BLS, canister signatures storing
+/// `cert_time_ns`, and non-canister delegation links).
+pub type SignatureCache = BoundedCache<u128>;
 
-    /// Creates a FIFO cache limited to `capacity` entries (at least one).
-    pub fn with_capacity(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
+/// Process-wide cache of verified subnet delegation certificates.
+pub type SubnetDelegationCache = BoundedCache<VerifiedSubnet>;
+
+#[cfg(target_arch = "wasm32")]
+const SIG_GENERATION_CAPACITY: usize = 256;
+#[cfg(not(target_arch = "wasm32"))]
+const SIG_GENERATION_CAPACITY: usize = 2048;
+
+const SUBNET_GENERATION_CAPACITY: usize = 64;
+
+static GLOBAL_SIGS: LazyLock<SignatureCache> =
+    LazyLock::new(|| BoundedCache::with_capacity(SIG_GENERATION_CAPACITY));
+
+static GLOBAL_SUBNETS: LazyLock<SubnetDelegationCache> =
+    LazyLock::new(|| BoundedCache::with_capacity(SUBNET_GENERATION_CAPACITY));
+
+impl<V> BoundedCache<V> {
+    /// Creates a two-generation cache where each generation holds up to
+    /// `generation_capacity` entries (at least one).
+    pub fn with_capacity(generation_capacity: usize) -> Self {
+        let generation_capacity = generation_capacity.max(1);
         Self {
-            capacity,
-            inner: Mutex::new(Inner {
-                entries: HashSet::with_capacity(capacity),
-                order: VecDeque::with_capacity(capacity),
+            generation_capacity,
+            inner: RwLock::new(Generations {
+                current: HashMap::with_capacity(generation_capacity),
+                previous: HashMap::new(),
             }),
         }
     }
 
-    /// The cache used by [`verify_certificate`](crate::verify_certificate).
-    pub fn global() -> &'static Self {
-        &GLOBAL
-    }
-
-    /// Hashes the verification inputs into a cache key.
+    /// Hashes the verification inputs into a collision-resistant cache key.
     pub fn entry(fields: &[&[u8]]) -> SignatureCacheEntry {
         let mut hasher = Sha256::new();
-        // Length-prefix each field so that different field lists, including
-        // lists of different lengths, cannot collide onto the same key.
+        // Length-prefix each field so different field splits or counts cannot collide.
         for field in fields {
             hasher.update((field.len() as u64).to_be_bytes());
             hasher.update(field);
@@ -87,30 +109,59 @@ impl SignatureCache {
         SignatureCacheEntry(hasher.finalize().into())
     }
 
-    pub fn contains(&self, entry: &SignatureCacheEntry) -> bool {
-        self.lock().entries.contains(entry)
-    }
-
-    /// Records a signature as verified.
+    /// Inserts a verified entry into the current generation, rotating
+    /// `current -> previous` when full.
     ///
     /// # Warning
-    /// Only insert an entry whose signature has actually been verified: a
-    /// hit short-circuits verification entirely.
-    pub fn insert(&self, entry: SignatureCacheEntry) {
-        let mut inner = self.lock();
-        if !inner.entries.insert(entry) {
-            return;
-        }
-        if inner.order.len() == self.capacity
-            && let Some(evicted) = inner.order.pop_front()
-        {
-            inner.entries.remove(&evicted);
-        }
-        inner.order.push_back(entry);
+    /// Only insert entries whose verification has actually succeeded.
+    pub fn insert(&self, entry: SignatureCacheEntry, value: V) {
+        self.write()
+            .insert_or_rotate(entry, value, self.generation_capacity);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Generations<V>> {
+        self.inner.read().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Generations<V>> {
+        self.inner.write().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+impl<V: Clone> BoundedCache<V> {
+    /// Looks up a cached value, taking only a shared read lock on the common
+    /// current-generation hit path.
+    pub fn get(&self, entry: &SignatureCacheEntry) -> Option<V> {
+        let promoted = {
+            let inner = self.read();
+            if let Some(value) = inner.current.get(entry) {
+                return Some(value.clone());
+            }
+            inner.previous.get(entry)?.clone()
+        };
+
+        // Best-effort promotion so hot keys survive the next rotation without
+        // blocking readers if a writer holds the lock.
+        if let Ok(mut inner) = self.inner.try_write() {
+            inner.insert_or_rotate(*entry, promoted.clone(), self.generation_capacity);
+        }
+        Some(promoted)
+    }
+
+    pub fn contains(&self, entry: &SignatureCacheEntry) -> bool {
+        self.get(entry).is_some()
+    }
+}
+
+impl SignatureCache {
+    pub fn global() -> &'static Self {
+        &GLOBAL_SIGS
+    }
+}
+
+impl SubnetDelegationCache {
+    pub fn global() -> &'static Self {
+        &GLOBAL_SUBNETS
     }
 }
 
@@ -124,11 +175,12 @@ mod tests {
 
     #[test]
     fn a_hit_requires_all_three_inputs_to_match() {
-        let cache = SignatureCache::default();
+        let cache = BoundedCache::with_capacity(16);
         let entry = key(b"pk", b"sig", b"msg");
-        assert!(!cache.contains(&entry));
+        assert_eq!(cache.get(&entry), None);
 
-        cache.insert(entry);
+        cache.insert(entry, 42u128);
+        assert_eq!(cache.get(&entry), Some(42));
         assert!(cache.contains(&entry));
 
         for other in [
@@ -136,15 +188,13 @@ mod tests {
             key(b"pk", b"sig2", b"msg"),
             key(b"pk", b"sig", b"msg2"),
         ] {
-            assert!(!cache.contains(&other));
+            assert_eq!(cache.get(&other), None);
         }
     }
 
     #[test]
     fn field_lengths_are_bound_into_the_key() {
-        // Without length prefixes these two triples would hash identically.
         assert_ne!(key(b"ab", b"c", b"d"), key(b"a", b"bc", b"d"));
-        // ...and neither can a different number of fields.
         assert_ne!(
             SignatureCache::entry(&[b"ab"]),
             SignatureCache::entry(&[b"a", b"b"])
@@ -153,49 +203,48 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_evicts_instead_of_growing_without_bound() {
-        let cache = SignatureCache::default();
-        let queue_capacity = cache.lock().order.capacity();
-        let first = key(b"pk", b"sig", &0u32.to_be_bytes());
-        for i in 0..=SignatureCache::DEFAULT_CAPACITY {
-            cache.insert(key(b"pk", b"sig", &(i as u32).to_be_bytes()));
+    fn hot_entries_survive_rotation_while_cold_entries_evict() {
+        let cache = BoundedCache::with_capacity(4);
+        let hot = key(b"pk", b"sig", b"hot");
+        let cold = key(b"pk", b"sig", b"cold");
+        cache.insert(hot, 1u128);
+        cache.insert(cold, 2u128);
+        for i in 0u32..4 {
+            cache.insert(key(b"pk", b"sig", &i.to_be_bytes()), u128::from(i));
         }
-
-        let inner = cache.lock();
-        assert_eq!(inner.order.capacity(), queue_capacity);
-        assert_eq!(inner.order.len(), SignatureCache::DEFAULT_CAPACITY);
-        assert_eq!(inner.entries.len(), SignatureCache::DEFAULT_CAPACITY);
-        // The oldest entry is the one that made room.
-        assert!(!inner.entries.contains(&first));
+        // `hot` and `cold` rotated into `previous`; touching `hot` promotes it.
+        assert_eq!(cache.get(&hot), Some(1));
+        for i in 10u32..14 {
+            cache.insert(key(b"pk", b"sig", &i.to_be_bytes()), u128::from(i));
+        }
+        assert_eq!(cache.get(&hot), Some(1));
+        assert_eq!(cache.get(&cold), None);
     }
 
     #[test]
-    fn reinserting_an_entry_does_not_consume_capacity_twice() {
-        let cache = SignatureCache::default();
-        let entry = key(b"pk", b"sig", b"msg");
-        cache.insert(entry);
-        cache.insert(entry);
-
-        let inner = cache.lock();
-        assert_eq!(inner.order.len(), 1);
-        assert_eq!(inner.entries.len(), 1);
-    }
-
-    #[test]
-    fn custom_capacity_controls_fifo_eviction() {
-        for capacity in [0, 1, 1024] {
-            let cache = SignatureCache::with_capacity(capacity);
+    fn cache_size_remains_bounded_across_rotations() {
+        for capacity in [0, 1, 8] {
+            let cache = BoundedCache::with_capacity(capacity);
             let limit = capacity.max(1);
-            let first = key(b"pk", b"sig", &0usize.to_be_bytes());
-            for i in 0..limit {
-                cache.insert(key(b"pk", b"sig", &i.to_be_bytes()));
+            for i in 0..limit * 5 {
+                cache.insert(key(b"pk", b"sig", &i.to_be_bytes()), i as u128);
             }
-            assert!(cache.contains(&first));
-            let last = key(b"pk", b"sig", &limit.to_be_bytes());
-            cache.insert(last);
-            assert!(!cache.contains(&first));
-            assert!(cache.contains(&last));
-            assert_eq!(cache.lock().entries.len(), limit);
+            let inner = cache.read();
+            assert!(inner.current.len() <= limit);
+            assert!(inner.previous.len() <= limit);
         }
+    }
+
+    #[test]
+    fn reinserting_same_entry_does_not_rotate_early() {
+        let cache = BoundedCache::with_capacity(2);
+        let a = key(b"pk", b"sig", b"a");
+        let b = key(b"pk", b"sig", b"b");
+        cache.insert(a, 1u128);
+        cache.insert(a, 1u128);
+        cache.insert(b, 2u128);
+        let inner = cache.read();
+        assert_eq!(inner.current.len(), 2);
+        assert!(inner.previous.is_empty());
     }
 }

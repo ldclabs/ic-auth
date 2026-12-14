@@ -47,7 +47,6 @@ mod ic_signature_verification;
 pub mod identity;
 
 pub use asn1::*;
-pub use ic_canister_sig_creation::CanisterSigPublicKey;
 
 #[cfg(feature = "envelope")]
 pub use certificate_verification::*;

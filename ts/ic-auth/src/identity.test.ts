@@ -230,6 +230,7 @@ describe('base64', () => {
     (decoder) => {
       if (decoder === 'fallback') disableNativeBase64()
       assert.deepEqual(fromBase64('b64:AQID'), new Uint8Array([1, 2, 3]))
+      assert.deepEqual(fromBase64('  b64:AQID  '), new Uint8Array([1, 2, 3]))
       assert.deepEqual(base64ToBytes('b64:-_8'), new Uint8Array([251, 255]))
       assert.deepEqual(fromBase64('b64:'), new Uint8Array())
       for (const malformed of [

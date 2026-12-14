@@ -12,7 +12,7 @@ Signature, delegation, HTTP envelope, and deep-link utilities for [IC-Auth](../.
 
 ```toml
 [dependencies]
-ic_auth_verifier = { version = "0.10", features = ["envelope"] }
+ic_auth_verifier = { version = "0.11", features = ["envelope"] }
 ```
 
 | Feature | Available functionality |
@@ -61,7 +61,7 @@ fn main() -> Result<(), String> {
 
 - A delegation chain may contain at most 5 entries. Each signature must authorize the next public key; the final key verifies the envelope signature.
 - Delegation expiration is encoded in **nanoseconds**, with a permitted clock drift of 300,000 milliseconds (5 minutes).
-- When `expect_target` is supplied, every delegation with a target list must include it. Omitting `expect_target` skips target membership checks; unrestricted delegations remain valid.
+- When `expect_target` is supplied, every delegation with a target list must include it. An explicit empty target list is always rejected; omitting `expect_target` skips membership checks for non-empty target lists, and unrestricted delegations (`targets: None`) remain valid.
 - When `expect_digest` and an embedded digest are both present, they must match. Either may supply the signed bytes; verification fails if both are absent.
 - Delegation signatures cover `permissions`. A single `queries` link limits the entire chain to queries and `read_state`. A chain containing only `all` or omitted permissions, and an identity without delegations, have effective permissions of `all`.
 
@@ -78,7 +78,7 @@ Compute the expected digest from the request or server-issued challenge. An embe
 | `h` | Optional signed digest bytes |
 | `d` | Optional ordered list of compact signed delegations |
 
-Use `to_bytes` / `from_bytes` for CBOR, and `to_base64` / `from_base64` for unprefixed Base64URL. `to_bytes` produces deterministic CBOR; decoding rejects trailing bytes. Rust JSON serialization of byte fields uses the `b64:` prefix described in the [types README](../ic_auth_types/README.md).
+Use `to_bytes` / `from_bytes` for CBOR, and `to_base64` / `from_base64` for unpadded, unprefixed Base64URL. `to_bytes` produces deterministic CBOR; decoding rejects trailing bytes. Rust JSON serialization of byte fields uses the `b64:` prefix described in the [types README](../ic_auth_types/README.md).
 
 Two HTTP representations are supported:
 
@@ -114,7 +114,7 @@ With `envelope` enabled:
 - `verify_certificate` and `parse_certificate_cbor` expose certificate-level operations.
 - `verify_delegation_chain` verifies a nonempty chain ending in the expected session key, with an optional DER root key. It does not take an expected target or enforce application permissions.
 
-Successful BLS verifications and whole canister signatures are remembered in a bounded in-process cache. A repeated canister signature, such as the delegation a session sends with every request, is accepted after re-checking only its certificate time.
+Successful subnet delegations, BLS verifications, whole canister signatures, and non-canister delegation links are remembered in bounded in-process caches. A repeated canister signature is accepted after re-checking only its cached certificate timestamp, skipping CBOR parsing and BLS verification.
 
 The signature/certificate APIs take UNIX time in **nanoseconds**. The default certificate window is 47 days in either direction. Pass `Some(offset_ns)` to `verify_canister_sig` or call `SignedEnvelope::verify_with_certificate_time_offset` to set a different window. The envelope applies it to each canister-signed delegation and to the final signature, including cache hits. Delegation expiration has its own clock-drift allowance.
 

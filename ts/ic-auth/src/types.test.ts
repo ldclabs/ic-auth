@@ -199,5 +199,43 @@ describe('types', () => {
         s: signature
       }
     )
+
+    // Nested compact delegations, numeric expirations, and mixed targets are
+    // normalized even when the outer structure already uses target field names.
+    const mixed = {
+      pubkey,
+      signature,
+      delegation: [
+        delegation,
+        { d: { p: pubkey, e: 123, t: [target.toUint8Array()] }, s: signature }
+      ]
+    } as unknown as SignedEnvelope
+    assert.deepEqual(toSignedEnvelope(mixed), {
+      pubkey,
+      signature,
+      delegation: [
+        delegation,
+        {
+          delegation: { pubkey, expiration: 123n, targets: [target] },
+          signature
+        }
+      ]
+    })
+    assert.deepEqual(
+      toDelegation({
+        pubkey,
+        expiration: 123 as unknown as bigint,
+        targets: [target.toUint8Array() as unknown as Principal]
+      }),
+      { pubkey, expiration: 123n, targets: [target] }
+    )
+    assert.deepEqual(
+      toDelegationCompact({
+        p: pubkey,
+        e: 123n,
+        t: [target as unknown as Uint8Array]
+      }),
+      { p: pubkey, e: 123n, t: [target.toUint8Array()] }
+    )
   })
 })

@@ -14,7 +14,7 @@ IC-Auth connects identity-based signing in TypeScript and Rust with signature ve
 | `@ldclabs/ic-auth` | TypeScript identities, signing, compact wire types, and deterministic CBOR | [TypeScript SDK](ts/ic-auth/README.md) |
 | `ic-auth-worker` | Cloudflare Worker and Containers deployment of the Rust HTTP verifier | [Cloudflare deployment](ts/ic-auth-worker/README.md) |
 
-Rust dependency examples use the workspace's `0.10` release line. The TypeScript package has its own version in [package.json](ts/ic-auth/package.json). To use changes from this checkout before publication, use Cargo path dependencies or build the TypeScript package locally.
+Rust dependency examples use the workspace's `0.11` release line. The TypeScript package has its own version in [package.json](ts/ic-auth/package.json). To use changes from this checkout before publication, use Cargo path dependencies or build the TypeScript package locally.
 
 ## Choose an integration
 
@@ -26,8 +26,8 @@ Rust dependency examples use the workspace's `0.10` release line. The TypeScript
 
 ```toml
 [dependencies]
-ic_auth_types = "0.10"
-ic_auth_verifier = { version = "0.10", features = ["envelope"] }
+ic_auth_types = "0.11"
+ic_auth_verifier = { version = "0.11", features = ["envelope"] }
 ```
 
 ```bash

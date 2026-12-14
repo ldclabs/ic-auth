@@ -1,14 +1,14 @@
 use candid::Principal;
-use ic_canister_sig_creation::CanisterSigPublicKey;
-use ic_certification::{Certificate, HashTree, LookupResult};
-use serde::{Deserialize, Serialize};
-use serde_bytes::ByteBuf;
+use ic_auth_types::cbor_from_slice_borrowed;
+use ic_certification::{LookupResult, certificate::Certificate, hash_tree::HashTree};
+use serde::Deserialize;
+use std::borrow::Cow;
 
 use crate::{
-    Algorithm,
+    Algorithm, CanisterSigPublicKey,
     asn1::parse_public_key,
     certificate_verification::{
-        parse_certificate_cbor, verify_certificate, verify_certificate_time,
+        check_certificate_time, parse_certificate_cbor_borrowed, verify_certificate_inner,
     },
     sha256,
     signature_cache::SignatureCache,
@@ -33,12 +33,12 @@ const CANISTER_SIG_CACHE_DOMAIN: &[u8] = b"ic-auth-canister-sig";
 /// <https://internetcomputer.org/docs/current/references/ic-interface-spec#canister-signatures>
 ///
 /// `ic_root_public_key_der` is the DER-encoded IC root public key, such as
-/// [`IC_ROOT_PK_DER`](ic_canister_sig_creation::IC_ROOT_PK_DER).
+/// [`IC_ROOT_PK_DER`](crate::IC_ROOT_PK_DER).
 ///
 /// A session presents the same canister signature on every request. Apart
 /// from the certificate's `/time`, the outcome depends only on the arguments,
-/// so a signature that verified before is accepted after re-checking
-/// certificate freshness alone.
+/// so a signature that verified before is accepted after re-checking its
+/// cached certificate timestamp alone (skipping CBOR decoding and BLS).
 pub fn verify_canister_sig(
     message: &[u8],
     signature_cbor: &[u8],
@@ -69,9 +69,8 @@ pub(crate) fn verify_canister_sig_raw(
     current_time_ns: u128,
     allowed_offset_ns: u128,
 ) -> Result<(), String> {
-    let signature = parse_signature_cbor(signature_cbor)?;
-    let certificate = parse_certificate_cbor(&signature.certificate)?;
-
+    // Check the cache before decoding either CBOR layer so repeated session
+    // requests do zero CBOR/HashTree allocation on the hot path.
     let entry = SignatureCache::entry(&[
         CANISTER_SIG_CACHE_DOMAIN,
         ic_root_public_key_der,
@@ -79,15 +78,18 @@ pub(crate) fn verify_canister_sig_raw(
         signature_cbor,
         message,
     ]);
-    if SignatureCache::global().contains(&entry) {
-        return verify_certificate_time(&certificate, current_time_ns, allowed_offset_ns);
+    if let Some(cert_time_ns) = SignatureCache::global().get(&entry) {
+        return check_certificate_time(cert_time_ns, current_time_ns, allowed_offset_ns);
     }
+
+    let signature = parse_signature_cbor(signature_cbor)?;
+    let certificate = parse_certificate_cbor_borrowed(signature.certificate.as_ref())?;
 
     let public_key = CanisterSigPublicKey::try_from_raw(public_key_raw)
         .map_err(|e| format!("failed to parse canister sig public key: {e}"))?;
     check_sig_path(&signature, &public_key, message)?;
     check_certified_data(&signature, &certificate, &public_key.canister_id)?;
-    verify_certificate(
+    let cert_time_ns = verify_certificate_inner(
         &certificate,
         public_key.canister_id.as_slice(),
         ic_root_public_key_der,
@@ -95,15 +97,15 @@ pub(crate) fn verify_canister_sig_raw(
         allowed_offset_ns,
     )?;
 
-    SignatureCache::global().insert(entry);
+    SignatureCache::global().insert(entry, cert_time_ns);
     Ok(())
 }
 
 // Check that the certificate's tree contains for the canister identified by
 // signing_canister_id an entry for certified_data that matches signature.tree.digest.
-fn check_certified_data(
-    signature: &CanisterSignature,
-    certificate: &Certificate,
+fn check_certified_data<S: AsRef<[u8]>>(
+    signature: &CanisterSignature<'_>,
+    certificate: &Certificate<S>,
     signing_canister_id: &Principal,
 ) -> Result<(), String> {
     let cert_data_path = [
@@ -123,7 +125,7 @@ fn check_certified_data(
 // Check that signature.tree contains an empty leaf at correct "sig"-path,
 // where the path is determined by hashes of canister_sig_pk.seed and msg.
 fn check_sig_path(
-    signature: &CanisterSignature,
+    signature: &CanisterSignature<'_>,
     canister_sig_pk: &CanisterSigPublicKey,
     msg: &[u8],
 ) -> Result<(), String> {
@@ -139,26 +141,72 @@ fn check_sig_path(
     Ok(())
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct CanisterSignature {
-    pub certificate: ByteBuf,
-    pub tree: HashTree,
+#[derive(Debug)]
+struct CowBytes<'a>(Cow<'a, [u8]>);
+
+impl AsRef<[u8]> for CowBytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
 }
 
-fn parse_signature_cbor(signature_cbor: &[u8]) -> Result<CanisterSignature, String> {
+impl<'de: 'a, 'a> Deserialize<'de> for CowBytes<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CowBytes<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("byte string")
+            }
+            fn visit_borrowed_bytes<E: serde::de::Error>(
+                self,
+                v: &'de [u8],
+            ) -> Result<Self::Value, E> {
+                Ok(CowBytes(Cow::Borrowed(v)))
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(CowBytes(Cow::Owned(v.to_vec())))
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(CowBytes(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_bytes(Visitor)
+    }
+}
+
+fn deserialize_cow_tree<'de: 'a, 'a, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashTree<Cow<'a, [u8]>>, D::Error> {
+    HashTree::<Cow<'de, [u8]>>::deserialize(deserializer)
+}
+
+#[derive(Debug, Deserialize)]
+struct CanisterSignature<'a> {
+    #[serde(borrow)]
+    pub certificate: CowBytes<'a>,
+    #[serde(borrow, deserialize_with = "deserialize_cow_tree")]
+    pub tree: HashTree<Cow<'a, [u8]>>,
+}
+
+fn parse_signature_cbor(signature_cbor: &[u8]) -> Result<CanisterSignature<'_>, String> {
     // 0xd9d9f7 (cf. https://tools.ietf.org/html/rfc7049#section-2.4.5) is the
     // self-describing CBOR tag required to be present by the interface spec.
-    if signature_cbor.len() < 3 || signature_cbor[0..3] != [0xd9, 0xd9, 0xf7] {
-        return Err("signature CBOR doesn't have a self-describing tag".to_string());
-    }
-    serde_cbor::from_slice::<CanisterSignature>(signature_cbor)
+    let body = signature_cbor
+        .strip_prefix(&[0xd9, 0xd9, 0xf7])
+        .ok_or_else(|| "signature CBOR doesn't have a self-describing tag".to_string())?;
+    cbor_from_slice_borrowed::<CanisterSignature<'_>>(body)
         .map_err(|e| format!("failed to parse signature CBOR: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ic_certification::{empty, labeled, leaf};
+    use crate::certificate_verification::parse_certificate_cbor;
+    use ic_certification::{
+        Certificate as OwnedCertificate,
+        hash_tree::{empty, label, leaf},
+    };
 
     fn canister_public_key() -> CanisterSigPublicKey {
         let pk_der =
@@ -194,7 +242,7 @@ mod tests {
     fn test_check_sig_path_errors() {
         let public_key = canister_public_key();
         let signature = CanisterSignature {
-            certificate: ByteBuf::from(vec![]),
+            certificate: CowBytes(Cow::Borrowed(&[])),
             tree: empty(),
         };
         assert_eq!(
@@ -205,12 +253,15 @@ mod tests {
         let seed_hash = sha256(&public_key.seed);
         let msg_hash = sha256(b"message");
         let signature = CanisterSignature {
-            certificate: ByteBuf::from(vec![]),
-            tree: labeled(
-                b"sig".to_vec(),
-                labeled(
-                    seed_hash.to_vec(),
-                    labeled(msg_hash.to_vec(), leaf(b"not-empty")),
+            certificate: CowBytes(Cow::Borrowed(&[])),
+            tree: label(
+                Cow::Borrowed(b"sig".as_slice()),
+                label(
+                    Cow::Owned(seed_hash.to_vec()),
+                    label(
+                        Cow::Owned(msg_hash.to_vec()),
+                        leaf(Cow::Borrowed(b"not-empty".as_slice())),
+                    ),
                 ),
             ),
         };
@@ -224,10 +275,10 @@ mod tests {
     fn test_check_certified_data_errors() {
         let public_key = canister_public_key();
         let signature = CanisterSignature {
-            certificate: ByteBuf::new(),
+            certificate: CowBytes(Cow::Borrowed(&[])),
             tree: empty(),
         };
-        let certificate = Certificate {
+        let certificate = OwnedCertificate {
             tree: empty(),
             signature: vec![],
             delegation: None,
@@ -237,12 +288,12 @@ mod tests {
             "certified_data entry not found"
         );
 
-        let certificate = Certificate {
-            tree: labeled(
+        let certificate = OwnedCertificate {
+            tree: label(
                 b"canister".to_vec(),
-                labeled(
+                label(
                     public_key.canister_id.as_slice().to_vec(),
-                    labeled(b"certified_data".to_vec(), leaf(b"mismatch")),
+                    label(b"certified_data".to_vec(), leaf(b"mismatch".to_vec())),
                 ),
             ),
             signature: vec![],

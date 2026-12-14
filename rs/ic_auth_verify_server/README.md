@@ -139,6 +139,7 @@ For CBOR requests, use `deterministicEncode` on the outer request object, keep e
 | `406` | No supported response format for `GET /` |
 | `413` | Request body larger than 64 KiB |
 | `415` | Missing or unsupported POST `Content-Type` |
+| `503` | Verification queue is full (`Retry-After: 1`) |
 
 See the verifier's [verification behavior](../ic_auth_verifier/README.md#verification-behavior) and [certificate defaults](../ic_auth_verifier/README.md#raw-signatures-and-certificates) for limits and time units.
 

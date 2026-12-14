@@ -12,7 +12,7 @@ Shared Rust data types for [IC-Auth](../../README.md): delegation records, compa
 
 ```toml
 [dependencies]
-ic_auth_types = "0.10"
+ic_auth_types = "0.11"
 ```
 
 The examples using Candid or JSON also need `candid = "0.10"` or `serde_json = "1"` as direct dependencies. For unreleased changes, point `ic_auth_types` at this directory with a Cargo `path` dependency.

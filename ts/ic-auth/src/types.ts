@@ -8,12 +8,7 @@ import { Principal } from '@icp-sdk/core/principal'
  */
 export type DelegationPermissions = 'queries' | 'all'
 
-/**
- * Full-name delegation record.
- *
- * A delegation authorizes `pubkey` to act for the previous identity in a chain
- * until `expiration`, optionally restricted to `targets`.
- */
+/** Full-name delegation record. */
 export interface Delegation {
   /** Delegated-to DER public key. */
   pubkey: Uint8Array
@@ -25,31 +20,7 @@ export interface Delegation {
   permissions?: DelegationPermissions
 }
 
-/**
- * Converts either full or compact delegation data into full-name form.
- */
-export function toDelegation(obj: Delegation | DelegationCompact): Delegation {
-  if ('pubkey' in obj && 'expiration' in obj) {
-    return obj
-  }
-
-  const val: Delegation = {
-    pubkey: obj.p,
-    expiration: BigInt(obj.e)
-  }
-  if (obj.t) {
-    val.targets = obj.t.map((target) => Principal.fromUint8Array(target))
-  }
-  if (obj.perm) {
-    val.permissions = obj.perm
-  }
-
-  return val
-}
-
-/**
- * Compact delegation form used by IC-Auth CBOR/JSON payloads.
- */
+/** Compact delegation form used by IC-Auth CBOR/JSON payloads. */
 export interface DelegationCompact {
   p: Uint8Array // pubkey
   e: bigint | number // expiration; CBOR decodes safe integers as numbers
@@ -57,33 +28,7 @@ export interface DelegationCompact {
   perm?: DelegationPermissions // permissions
 }
 
-/**
- * Converts either full or compact delegation data into compact form.
- */
-export function toDelegationCompact(
-  obj: Delegation | DelegationCompact
-): DelegationCompact {
-  if ('p' in obj && 'e' in obj) {
-    return obj
-  }
-
-  const val: DelegationCompact = {
-    p: obj.pubkey,
-    e: obj.expiration
-  }
-  if (obj.targets) {
-    val.t = obj.targets.map((target) => target.toUint8Array())
-  }
-  if (obj.permissions) {
-    val.perm = obj.permissions
-  }
-
-  return val
-}
-
-/**
- * Full-name signed delegation record.
- */
+/** Full-name signed delegation record. */
 export interface SignedDelegation {
   /** Delegation payload that was signed. */
   delegation: Delegation
@@ -91,49 +36,13 @@ export interface SignedDelegation {
   signature: Uint8Array
 }
 
-/**
- * Converts either full or compact signed delegation data into full-name form.
- */
-export function toSignedDelegation(
-  obj: SignedDelegation | SignedDelegationCompact
-): SignedDelegation {
-  if ('delegation' in obj && 'signature' in obj) {
-    return obj
-  }
-
-  return {
-    delegation: toDelegation(obj.d),
-    signature: obj.s
-  }
-}
-
-/**
- * Compact signed delegation form used by IC-Auth CBOR/JSON payloads.
- */
+/** Compact signed delegation form used by IC-Auth CBOR/JSON payloads. */
 export interface SignedDelegationCompact {
   d: DelegationCompact // delegation
   s: Uint8Array // signature
 }
 
-/**
- * Converts either full or compact signed delegation data into compact form.
- */
-export function toSignedDelegationCompact(
-  obj: SignedDelegation | SignedDelegationCompact
-): SignedDelegationCompact {
-  if ('d' in obj && 's' in obj) {
-    return obj
-  }
-
-  return {
-    d: toDelegationCompact(obj.delegation),
-    s: obj.signature
-  }
-}
-
-/**
- * Full-name deep-link sign-in request payload.
- */
+/** Full-name deep-link sign-in request payload. */
 export interface DeepLinkSignInRequest {
   /** Session public key that should receive the returned delegation. */
   session_pubkey: Uint8Array
@@ -141,49 +50,13 @@ export interface DeepLinkSignInRequest {
   max_time_to_live: bigint
 }
 
-/**
- * Converts either full or compact sign-in request data into full-name form.
- */
-export function toDeepLinkSignInRequest(
-  obj: DeepLinkSignInRequest | DeepLinkSignInRequestCompact
-): DeepLinkSignInRequest {
-  if ('session_pubkey' in obj && 'max_time_to_live' in obj) {
-    return obj
-  }
-
-  return {
-    session_pubkey: obj.s,
-    max_time_to_live: BigInt(obj.m)
-  }
-}
-
-/**
- * Compact deep-link sign-in request payload.
- */
+/** Compact deep-link sign-in request payload. */
 export interface DeepLinkSignInRequestCompact {
   s: Uint8Array // session_pubkey
   m: bigint | number // max_time_to_live; CBOR decodes safe integers as numbers
 }
 
-/**
- * Converts either full or compact sign-in request data into compact form.
- */
-export function toDeepLinkSignInRequestCompact(
-  obj: DeepLinkSignInRequest | DeepLinkSignInRequestCompact
-): DeepLinkSignInRequestCompact {
-  if ('s' in obj && 'm' in obj) {
-    return obj
-  }
-
-  return {
-    s: obj.session_pubkey,
-    m: obj.max_time_to_live
-  }
-}
-
-/**
- * Full-name deep-link sign-in response payload.
- */
+/** Full-name deep-link sign-in response payload. */
 export interface DeepLinkSignInResponse {
   /** User public key at the head of the delegation chain. */
   user_pubkey: Uint8Array
@@ -195,50 +68,12 @@ export interface DeepLinkSignInResponse {
   origin: string
 }
 
-/**
- * Converts either full or compact sign-in response data into full-name form.
- */
-export function toDeepLinkSignInResponse(
-  obj: DeepLinkSignInResponse | DeepLinkSignInResponseCompact
-): DeepLinkSignInResponse {
-  if ('user_pubkey' in obj && 'delegations' in obj) {
-    return obj
-  }
-
-  return {
-    user_pubkey: obj.u,
-    delegations: obj.d.map(toSignedDelegation),
-    authn_method: obj.a,
-    origin: obj.o
-  }
-}
-
-/**
- * Compact deep-link sign-in response payload.
- */
+/** Compact deep-link sign-in response payload. */
 export interface DeepLinkSignInResponseCompact {
   u: Uint8Array // user_pubkey
   d: SignedDelegationCompact[] // delegations
   a: string // authn_method
   o: string // origin
-}
-
-/**
- * Converts either full or compact sign-in response data into compact form.
- */
-export function toDeepLinkSignInResponseCompact(
-  obj: DeepLinkSignInResponse | DeepLinkSignInResponseCompact
-): DeepLinkSignInResponseCompact {
-  if ('u' in obj && 'd' in obj) {
-    return obj
-  }
-
-  return {
-    u: obj.user_pubkey,
-    d: obj.delegations.map(toSignedDelegationCompact),
-    a: obj.authn_method,
-    o: obj.origin
-  }
 }
 
 /**
@@ -266,6 +101,172 @@ export interface LegacySignedEnvelope {
   delegation?: Array<SignedDelegation | SignedDelegationCompact>
 }
 
+/** Compact signed envelope form used by deterministic CBOR signing. */
+export interface SignedEnvelopeCompact {
+  p: Uint8Array // pubkey | public_key
+  s: Uint8Array // signature
+  h?: Uint8Array // digest
+  d?: SignedDelegationCompact[] // delegation
+}
+
+function mapIfChanged<T, U>(items: readonly T[], fn: (item: T) => U): U[] {
+  let out: U[] | undefined
+  for (let i = 0; i < items.length; i++) {
+    const next = fn(items[i])
+    if (out) {
+      out[i] = next
+    } else if ((next as unknown) !== (items[i] as unknown)) {
+      out = items.slice(0, i) as unknown as U[]
+      out[i] = next
+    }
+  }
+  return out ?? (items as unknown as U[])
+}
+
+function toPrincipal(target: Principal | Uint8Array): Principal {
+  return target instanceof Uint8Array
+    ? Principal.fromUint8Array(target)
+    : target
+}
+
+function toTargetBytes(target: Principal | Uint8Array): Uint8Array {
+  return target instanceof Uint8Array ? target : target.toUint8Array()
+}
+
+/** Converts either full or compact delegation data into full-name form. */
+export function toDelegation(obj: Delegation | DelegationCompact): Delegation {
+  if ('pubkey' in obj && 'expiration' in obj) {
+    const expiration = BigInt(obj.expiration)
+    const targets = obj.targets && mapIfChanged(obj.targets, toPrincipal)
+    if (expiration === obj.expiration && targets === obj.targets) {
+      return obj
+    }
+    return {
+      pubkey: obj.pubkey,
+      expiration,
+      ...(targets && { targets }),
+      ...(obj.permissions && { permissions: obj.permissions })
+    }
+  }
+
+  return {
+    pubkey: obj.p,
+    expiration: BigInt(obj.e),
+    ...(obj.t && { targets: obj.t.map(toPrincipal) }),
+    ...(obj.perm && { permissions: obj.perm })
+  }
+}
+
+/** Converts either full or compact delegation data into compact form. */
+export function toDelegationCompact(
+  obj: Delegation | DelegationCompact
+): DelegationCompact {
+  if ('p' in obj && 'e' in obj) {
+    const t = obj.t && mapIfChanged(obj.t, toTargetBytes)
+    if (t === obj.t) {
+      return obj
+    }
+    return {
+      p: obj.p,
+      e: obj.e,
+      ...(t && { t }),
+      ...(obj.perm && { perm: obj.perm })
+    }
+  }
+
+  return {
+    p: obj.pubkey,
+    e: obj.expiration,
+    ...(obj.targets && { t: obj.targets.map(toTargetBytes) }),
+    ...(obj.permissions && { perm: obj.permissions })
+  }
+}
+
+/** Converts either full or compact signed delegation data into full-name form. */
+export function toSignedDelegation(
+  obj: SignedDelegation | SignedDelegationCompact
+): SignedDelegation {
+  if ('delegation' in obj && 'signature' in obj) {
+    const delegation = toDelegation(obj.delegation)
+    return delegation === obj.delegation
+      ? obj
+      : { delegation, signature: obj.signature }
+  }
+
+  return { delegation: toDelegation(obj.d), signature: obj.s }
+}
+
+/** Converts either full or compact signed delegation data into compact form. */
+export function toSignedDelegationCompact(
+  obj: SignedDelegation | SignedDelegationCompact
+): SignedDelegationCompact {
+  if ('d' in obj && 's' in obj) {
+    const d = toDelegationCompact(obj.d)
+    return d === obj.d ? obj : { d, s: obj.s }
+  }
+
+  return { d: toDelegationCompact(obj.delegation), s: obj.signature }
+}
+
+/** Converts either full or compact sign-in request data into full-name form. */
+export function toDeepLinkSignInRequest(
+  obj: DeepLinkSignInRequest | DeepLinkSignInRequestCompact
+): DeepLinkSignInRequest {
+  if ('session_pubkey' in obj && 'max_time_to_live' in obj) {
+    const ttl = BigInt(obj.max_time_to_live)
+    return ttl === obj.max_time_to_live
+      ? obj
+      : { session_pubkey: obj.session_pubkey, max_time_to_live: ttl }
+  }
+
+  return { session_pubkey: obj.s, max_time_to_live: BigInt(obj.m) }
+}
+
+/** Converts either full or compact sign-in request data into compact form. */
+export function toDeepLinkSignInRequestCompact(
+  obj: DeepLinkSignInRequest | DeepLinkSignInRequestCompact
+): DeepLinkSignInRequestCompact {
+  if ('s' in obj && 'm' in obj) {
+    return obj
+  }
+
+  return { s: obj.session_pubkey, m: obj.max_time_to_live }
+}
+
+/** Converts either full or compact sign-in response data into full-name form. */
+export function toDeepLinkSignInResponse(
+  obj: DeepLinkSignInResponse | DeepLinkSignInResponseCompact
+): DeepLinkSignInResponse {
+  if ('user_pubkey' in obj && 'delegations' in obj) {
+    const delegations = mapIfChanged(obj.delegations, toSignedDelegation)
+    return delegations === obj.delegations ? obj : { ...obj, delegations }
+  }
+
+  return {
+    user_pubkey: obj.u,
+    delegations: obj.d.map(toSignedDelegation),
+    authn_method: obj.a,
+    origin: obj.o
+  }
+}
+
+/** Converts either full or compact sign-in response data into compact form. */
+export function toDeepLinkSignInResponseCompact(
+  obj: DeepLinkSignInResponse | DeepLinkSignInResponseCompact
+): DeepLinkSignInResponseCompact {
+  if ('u' in obj && 'd' in obj) {
+    const d = mapIfChanged(obj.d, toSignedDelegationCompact)
+    return d === obj.d ? obj : { ...obj, d }
+  }
+
+  return {
+    u: obj.user_pubkey,
+    d: obj.delegations.map(toSignedDelegationCompact),
+    a: obj.authn_method,
+    o: obj.origin
+  }
+}
+
 /**
  * Converts compact, full-name, or legacy `public_key` envelope data into
  * full-name form.
@@ -274,66 +275,45 @@ export function toSignedEnvelope(
   obj: SignedEnvelope | SignedEnvelopeCompact | LegacySignedEnvelope
 ): SignedEnvelope {
   if ('pubkey' in obj && 'signature' in obj) {
-    return obj
+    const delegation =
+      obj.delegation && mapIfChanged(obj.delegation, toSignedDelegation)
+    return delegation === obj.delegation ? obj : { ...obj, delegation }
   }
 
   if ('public_key' in obj && 'signature' in obj) {
-    const val: SignedEnvelope = {
+    return {
       pubkey: obj.public_key,
-      signature: obj.signature
+      signature: obj.signature,
+      ...(obj.digest && { digest: obj.digest }),
+      ...(obj.delegation && {
+        delegation: obj.delegation.map(toSignedDelegation)
+      })
     }
-    if (obj.digest) {
-      val.digest = obj.digest
-    }
-    if (obj.delegation) {
-      val.delegation = obj.delegation.map(toSignedDelegation)
-    }
-    return val
   }
 
-  const val: SignedEnvelope = {
+  return {
     pubkey: obj.p,
-    signature: obj.s
+    signature: obj.s,
+    ...(obj.h && { digest: obj.h }),
+    ...(obj.d && { delegation: obj.d.map(toSignedDelegation) })
   }
-  if (obj.h) {
-    val.digest = obj.h
-  }
-  if (obj.d) {
-    val.delegation = obj.d.map(toSignedDelegation)
-  }
-  return val
 }
 
-/**
- * Compact signed envelope form used by deterministic CBOR signing.
- */
-export interface SignedEnvelopeCompact {
-  p: Uint8Array // pubkey | public_key
-  s: Uint8Array // signature
-  h?: Uint8Array // digest
-  d?: SignedDelegationCompact[] // delegation
-}
-
-/**
- * Converts full-name or compact envelope data into compact form.
- */
+/** Converts full-name or compact envelope data into compact form. */
 export function toSignedEnvelopeCompact(
   obj: SignedEnvelope | SignedEnvelopeCompact | LegacySignedEnvelope
 ): SignedEnvelopeCompact {
   if ('p' in obj && 's' in obj) {
-    return obj
+    const d = obj.d && mapIfChanged(obj.d, toSignedDelegationCompact)
+    return d === obj.d ? obj : { ...obj, d }
   }
 
-  const val: SignedEnvelopeCompact = {
+  return {
     p: 'pubkey' in obj ? obj.pubkey : obj.public_key,
-    s: obj.signature
+    s: obj.signature,
+    ...(obj.digest && { h: obj.digest }),
+    ...(obj.delegation && {
+      d: obj.delegation.map(toSignedDelegationCompact)
+    })
   }
-  if (obj.digest) {
-    val.h = obj.digest
-  }
-  if (obj.delegation) {
-    val.d = obj.delegation.map(toSignedDelegationCompact)
-  }
-
-  return val
 }

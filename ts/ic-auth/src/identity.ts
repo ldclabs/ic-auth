@@ -3,6 +3,7 @@ import { DelegationChain, DelegationIdentity } from '@icp-sdk/core/identity'
 import { sha3_256 } from '@noble/hashes/sha3.js'
 import { deterministicEncode } from './cbor.js'
 import {
+  type SignedDelegation,
   type SignedEnvelopeCompact,
   toSignedDelegationCompact
 } from './types.js'
@@ -49,7 +50,7 @@ export async function signArbitrary(
   const sig = await identity.sign(signedBytes)
   const delegations = identity
     .getDelegation()
-    .delegations.map(toSignedDelegationCompact)
+    .delegations.map((d) => toSignedDelegationCompact(d as SignedDelegation))
   const val: SignedEnvelopeCompact = {
     p: identity.getPublicKey().toDer(),
     s: new Uint8Array(sig),
@@ -116,7 +117,10 @@ const B64_PREFIX = 'b64:'
  * helpers when available, then falls back to `atob`.
  */
 export function fromBase64(str: string): Uint8Array {
-  const data = str.startsWith(B64_PREFIX) ? str.slice(B64_PREFIX.length) : str
+  const trimmed = str.trim()
+  const data = trimmed.startsWith(B64_PREFIX)
+    ? trimmed.slice(B64_PREFIX.length)
+    : trimmed
   const urlSafe = data.includes('-') || data.includes('_')
   if (typeof Uint8Array.fromBase64 === 'function') {
     if (urlSafe) {

@@ -10,12 +10,12 @@ categories.workspace = true
 license.workspace = true
 
 [dependencies]
-ic_auth_types = { path = "../ic_auth_types", version = "0.10.6" }
+ic_auth_types = { path = "../ic_auth_types", version = "0.11.0" }
 # Only `envelope` is needed to verify: `full` would add `identity`, pulling in
 # ic-agent -> reqwest -> rustls -> aws-lc-sys. This server never opens an
 # outbound connection, so that is an unused HTTP+TLS stack (and a C dependency)
 # linked into the binary. The tests do need it, so they enable it below.
-ic_auth_verifier = { path = "../ic_auth_verifier", version = "0.10.6", features = [
+ic_auth_verifier = { path = "../ic_auth_verifier", version = "0.11.0", features = [
   "envelope",
 ] }
 axum = { version = "0.8", features = [
@@ -35,6 +35,6 @@ log = { version = "0.4", features = ["kv_serde"] }
 ic-agent = { workspace = true }
 tokio = { version = "1", features = ["time"] }
 tower = { version = "0.5", features = ["util"] }
-ic_auth_verifier = { path = "../ic_auth_verifier", version = "0.10.6", features = [
+ic_auth_verifier = { path = "../ic_auth_verifier", version = "0.11.0", features = [
   "full",
 ] }

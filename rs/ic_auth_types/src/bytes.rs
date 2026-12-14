@@ -1,6 +1,7 @@
 use base64::{
-    Engine,
+    DecodeError, DecodeSliceError, Engine,
     display::Base64Display,
+    engine::GeneralPurpose,
     prelude::{BASE64_STANDARD, BASE64_STANDARD_NO_PAD, BASE64_URL_SAFE, BASE64_URL_SAFE_NO_PAD},
 };
 use candid::CandidType;
@@ -53,7 +54,7 @@ pub const B64_PREFIX: &str = "b64:";
 /// let parsed: Example = serde_json::from_str(r#"{"data":"AQIDBA=="}"#).unwrap();
 /// assert_eq!(parsed.data.as_ref(), &[1, 2, 3, 4]);
 /// ```
-#[derive(CandidType, Default, Clone, Eq, Ord)]
+#[derive(CandidType, Default, Clone, Eq, Ord, Hash)]
 pub struct ByteBufB64(pub Vec<u8>);
 
 impl ByteBufB64 {
@@ -138,7 +139,7 @@ impl ByteBufB64 {
 /// let parsed: Example = serde_json::from_str(r#"{"data":"AQIDBA=="}"#).unwrap();
 /// assert_eq!(parsed.data.as_ref(), &[1, 2, 3, 4]);
 /// ```
-#[derive(CandidType, Copy, Clone, Eq, Ord)]
+#[derive(CandidType, Copy, Clone, Eq, Ord, Hash)]
 pub struct ByteArrayB64<const N: usize>(pub [u8; N]);
 
 impl<const N: usize> ByteArrayB64<N> {
@@ -203,295 +204,6 @@ impl<const N: usize> Default for ByteArrayB64<N> {
     }
 }
 
-impl Display for ByteBufB64 {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "{B64_PREFIX}{}",
-            Base64Display::new(&self.0, &BASE64_URL_SAFE)
-        )
-    }
-}
-
-impl Debug for ByteBufB64 {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "ByteBufB64({self})")
-    }
-}
-
-impl<const N: usize> Display for ByteArrayB64<N> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "{B64_PREFIX}{}",
-            Base64Display::new(&self.0, &BASE64_URL_SAFE)
-        )
-    }
-}
-
-impl<const N: usize> Debug for ByteArrayB64<N> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "ByteArrayB64<{N}>({self})")
-    }
-}
-
-/// Implements `AsRef<[u8]>` for `ByteBufB64` to allow borrowing the underlying byte slice.
-impl AsRef<[u8]> for ByteBufB64 {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-/// Implements `AsMut<[u8]>` for `ByteBufB64` to allow mutably borrowing the underlying byte slice.
-impl AsMut<[u8]> for ByteBufB64 {
-    fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.0
-    }
-}
-
-/// Implements `AsRef<[u8; N]>` for `ByteArrayB64<N>` to allow borrowing the underlying byte array.
-impl<const N: usize> AsRef<[u8; N]> for ByteArrayB64<N> {
-    fn as_ref(&self) -> &[u8; N] {
-        &self.0
-    }
-}
-
-/// Implements `AsMut<[u8; N]>` for `ByteArrayB64<N>` to allow mutably borrowing the underlying byte array.
-impl<const N: usize> AsMut<[u8; N]> for ByteArrayB64<N> {
-    fn as_mut(&mut self) -> &mut [u8; N] {
-        &mut self.0
-    }
-}
-
-/// Implements `Deref` for `ByteBufB64` to allow transparent access to the underlying `Vec<u8>`.
-impl Deref for ByteBufB64 {
-    type Target = Vec<u8>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-/// Implements `DerefMut` for `ByteBufB64` to allow transparent mutable access to the underlying `Vec<u8>`.
-impl DerefMut for ByteBufB64 {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-/// Implements `Deref` for `ByteArrayB64<N>` to allow transparent access to the underlying `[u8; N]`.
-impl<const N: usize> Deref for ByteArrayB64<N> {
-    type Target = [u8; N];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-/// Implements `DerefMut` for `ByteArrayB64<N>` to allow transparent mutable access to the underlying `[u8; N]`.
-impl<const N: usize> DerefMut for ByteArrayB64<N> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-/// Implements `From<Vec<u8>>` for `ByteBufB64` to allow easy conversion from a byte vector.
-impl From<Vec<u8>> for ByteBufB64 {
-    fn from(bytes: Vec<u8>) -> Self {
-        ByteBufB64(bytes)
-    }
-}
-
-/// Implements `From<[u8; N]>` for `ByteBufB64` to allow easy conversion from a byte array.
-impl<const N: usize> From<[u8; N]> for ByteBufB64 {
-    fn from(bytes: [u8; N]) -> Self {
-        ByteBufB64(bytes.into())
-    }
-}
-
-/// Implements `From<ByteBuf>` for `ByteBufB64` to allow easy conversion from a `serde_bytes::ByteBuf`.
-impl From<ByteBuf> for ByteBufB64 {
-    fn from(v: ByteBuf) -> Self {
-        ByteBufB64(v.into_vec())
-    }
-}
-
-/// Implements `From<[u8; N]>` for `ByteArrayB64<N>` to allow easy conversion from a byte array.
-impl<const N: usize> From<[u8; N]> for ByteArrayB64<N> {
-    fn from(bytes: [u8; N]) -> Self {
-        ByteArrayB64(bytes)
-    }
-}
-
-/// Implements `From<ByteArray<N>>` for `ByteArrayB64<N>` to allow easy conversion from a `serde_bytes::ByteArray<N>`.
-impl<const N: usize> From<ByteArray<N>> for ByteArrayB64<N> {
-    fn from(v: ByteArray<N>) -> Self {
-        ByteArrayB64(v.into_array())
-    }
-}
-
-/// Implements `TryFrom<&[u8]>` for `ByteArrayB64<N>` to allow checked conversion from a slice.
-impl<const N: usize> TryFrom<&[u8]> for ByteArrayB64<N> {
-    type Error = core::array::TryFromSliceError;
-
-    fn try_from(s: &[u8]) -> Result<Self, Self::Error> {
-        let arr: [u8; N] = s.try_into()?;
-        Ok(ByteArrayB64(arr))
-    }
-}
-
-/// Implements `TryFrom<Vec<u8>>` for `ByteArrayB64<N>` to allow checked conversion from a `Vec<u8>`.
-impl<const N: usize> TryFrom<Vec<u8>> for ByteArrayB64<N> {
-    type Error = Vec<u8>;
-
-    fn try_from(s: Vec<u8>) -> Result<Self, Self::Error> {
-        let arr: [u8; N] = s.try_into()?;
-        Ok(ByteArrayB64(arr))
-    }
-}
-
-/// Implements `FromStr` for `ByteBufB64` to allow easy conversion from a Base64URL encoded string.
-impl FromStr for ByteBufB64 {
-    type Err = base64::DecodeError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let v = try_from_base64(s)?;
-        Ok(ByteBufB64(v))
-    }
-}
-
-/// Implements `From<&str>` for `ByteBufB64` to allow easy conversion from a Base64URL encoded string.
-impl TryFrom<&str> for ByteBufB64 {
-    type Error = base64::DecodeError;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        ByteBufB64::from_str(s)
-    }
-}
-
-/// Implements `FromStr` for `ByteArrayB64<N>` to allow easy conversion from a Base64URL encoded string.
-impl<const N: usize> FromStr for ByteArrayB64<N> {
-    type Err = base64::DecodeError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let v = try_from_base64(s)?;
-        let l = v.len();
-        let v: [u8; N] = v
-            .try_into()
-            .map_err(|_| base64::DecodeError::InvalidLength(l))?;
-        Ok(ByteArrayB64(v))
-    }
-}
-
-/// Implements `From<&str>` for `ByteArrayB64<N>` to allow easy conversion from a Base64URL encoded string.
-impl<const N: usize> TryFrom<&str> for ByteArrayB64<N> {
-    type Error = base64::DecodeError;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        ByteArrayB64::from_str(s)
-    }
-}
-
-impl<Rhs> PartialEq<Rhs> for ByteBufB64
-where
-    Rhs: ?Sized + AsRef<[u8]>,
-{
-    fn eq(&self, other: &Rhs) -> bool {
-        self.as_ref().eq(other.as_ref())
-    }
-}
-
-impl<const N: usize, Rhs> PartialEq<Rhs> for ByteArrayB64<N>
-where
-    Rhs: ?Sized + AsRef<[u8; N]>,
-{
-    fn eq(&self, other: &Rhs) -> bool {
-        self.as_ref().eq(other.as_ref())
-    }
-}
-
-impl<Rhs> PartialOrd<Rhs> for ByteBufB64
-where
-    Rhs: ?Sized + AsRef<[u8]>,
-{
-    fn partial_cmp(&self, other: &Rhs) -> Option<core::cmp::Ordering> {
-        self.as_ref().partial_cmp(other.as_ref())
-    }
-}
-
-impl<const N: usize, Rhs> PartialOrd<Rhs> for ByteArrayB64<N>
-where
-    Rhs: ?Sized + AsRef<[u8; N]>,
-{
-    fn partial_cmp(&self, other: &Rhs) -> Option<core::cmp::Ordering> {
-        self.as_ref().partial_cmp(other.as_ref())
-    }
-}
-
-impl core::hash::Hash for ByteBufB64 {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
-
-impl<const N: usize> core::hash::Hash for ByteArrayB64<N> {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
-
-impl IntoIterator for ByteBufB64 {
-    type Item = u8;
-    type IntoIter = <Vec<u8> as IntoIterator>::IntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a ByteBufB64 {
-    type Item = &'a u8;
-    type IntoIter = <&'a [u8] as IntoIterator>::IntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a mut ByteBufB64 {
-    type Item = &'a mut u8;
-    type IntoIter = <&'a mut [u8] as IntoIterator>::IntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter_mut()
-    }
-}
-
-impl<const N: usize> IntoIterator for ByteArrayB64<N> {
-    type Item = u8;
-    type IntoIter = <[u8; N] as IntoIterator>::IntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
-    }
-}
-
-impl<'a, const N: usize> IntoIterator for &'a ByteArrayB64<N> {
-    type Item = &'a u8;
-    type IntoIter = <&'a [u8; N] as IntoIterator>::IntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
-impl<'a, const N: usize> IntoIterator for &'a mut ByteArrayB64<N> {
-    type Item = &'a mut u8;
-    type IntoIter = <&'a mut [u8; N] as IntoIterator>::IntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter_mut()
-    }
-}
-
 /// Wrapper around borrowed/owned byte slice to serialize and deserialize efficiently.
 /// If the serialization format is human readable (formats like JSON and YAML), it will be encoded
 /// in Base64URL with a `b64:` prefix. Otherwise, it will be serialized as a byte array.
@@ -541,30 +253,144 @@ impl<'a> BytesB64<'a> {
     }
 }
 
-impl Display for BytesB64<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "{B64_PREFIX}{}",
-            Base64Display::new(self.0.as_ref(), &BASE64_URL_SAFE)
-        )
+fn fmt_b64(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+        f,
+        "{B64_PREFIX}{}",
+        Base64Display::new(bytes, &BASE64_URL_SAFE)
+    )
+}
+
+fn serialize_b64<S: serde::Serializer>(
+    display: &impl Display,
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+        serializer.collect_str(display)
+    } else {
+        serializer.serialize_bytes(bytes)
     }
 }
 
-impl Debug for BytesB64<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "BytesB64({self})")
-    }
+macro_rules! impl_b64_fmt_ser_str {
+    ($ty:ty, $debug:literal $(, $($gen:tt)*)?) => {
+        impl $(<$($gen)*>)? Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt_b64(&self.0, f)
+            }
+        }
+
+        impl $(<$($gen)*>)? Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, $debug, self)
+            }
+        }
+
+        impl $(<$($gen)*>)? serde::Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serialize_b64(self, &self.0, serializer)
+            }
+        }
+
+        impl $(<$($gen)*>)? TryFrom<&str> for $ty {
+            type Error = DecodeError;
+
+            fn try_from(s: &str) -> Result<Self, Self::Error> {
+                Self::from_str(s)
+            }
+        }
+    };
 }
 
-/// Implements `AsRef<[u8]>` for `BytesB64` to allow borrowing the underlying byte slice.
+impl_b64_fmt_ser_str!(ByteBufB64, "ByteBufB64({})");
+impl_b64_fmt_ser_str!(ByteArrayB64<N>, "ByteArrayB64<{N}>({})", const N: usize);
+impl_b64_fmt_ser_str!(BytesB64<'_>, "BytesB64({})");
+
+macro_rules! impl_deref_and_iter {
+    ($ty:ty, $target:ty, $as_ref:ty $(, $($gen:tt)*)?) => {
+        impl $(<$($gen)*>)? AsRef<$as_ref> for $ty {
+            fn as_ref(&self) -> &$as_ref {
+                &self.0
+            }
+        }
+
+        impl $(<$($gen)*>)? AsMut<$as_ref> for $ty {
+            fn as_mut(&mut self) -> &mut $as_ref {
+                &mut self.0
+            }
+        }
+
+        impl $(<$($gen)*>)? Deref for $ty {
+            type Target = $target;
+
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl $(<$($gen)*>)? DerefMut for $ty {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+
+        impl<Rhs $(, $($gen)*)?> PartialEq<Rhs> for $ty
+        where
+            Rhs: ?Sized + AsRef<$as_ref>,
+        {
+            fn eq(&self, other: &Rhs) -> bool {
+                self.as_ref().eq(other.as_ref())
+            }
+        }
+
+        impl<Rhs $(, $($gen)*)?> PartialOrd<Rhs> for $ty
+        where
+            Rhs: ?Sized + AsRef<$as_ref>,
+        {
+            fn partial_cmp(&self, other: &Rhs) -> Option<core::cmp::Ordering> {
+                self.as_ref().partial_cmp(other.as_ref())
+            }
+        }
+
+        impl $(<$($gen)*>)? IntoIterator for $ty {
+            type Item = u8;
+            type IntoIter = <$target as IntoIterator>::IntoIter;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.0.into_iter()
+            }
+        }
+
+        impl<'a $(, $($gen)*)?> IntoIterator for &'a $ty {
+            type Item = &'a u8;
+            type IntoIter = core::slice::Iter<'a, u8>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.0.iter()
+            }
+        }
+
+        impl<'a $(, $($gen)*)?> IntoIterator for &'a mut $ty {
+            type Item = &'a mut u8;
+            type IntoIter = core::slice::IterMut<'a, u8>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.0.iter_mut()
+            }
+        }
+    };
+}
+
+impl_deref_and_iter!(ByteBufB64, Vec<u8>, [u8]);
+impl_deref_and_iter!(ByteArrayB64<N>, [u8; N], [u8; N], const N: usize);
+
 impl AsRef<[u8]> for BytesB64<'_> {
     fn as_ref(&self) -> &[u8] {
         self.0.as_ref()
     }
 }
 
-/// Implements `Deref` for `BytesB64` to allow transparent access to the underlying byte slice.
 impl Deref for BytesB64<'_> {
     type Target = [u8];
 
@@ -573,74 +399,116 @@ impl Deref for BytesB64<'_> {
     }
 }
 
-/// Implements `From<&[u8]>` for `BytesB64` to allow easy conversion from a byte slice.
+impl From<Vec<u8>> for ByteBufB64 {
+    fn from(bytes: Vec<u8>) -> Self {
+        ByteBufB64(bytes)
+    }
+}
+
+impl<const N: usize> From<[u8; N]> for ByteBufB64 {
+    fn from(bytes: [u8; N]) -> Self {
+        ByteBufB64(bytes.into())
+    }
+}
+
+impl From<ByteBuf> for ByteBufB64 {
+    fn from(v: ByteBuf) -> Self {
+        ByteBufB64(v.into_vec())
+    }
+}
+
+impl<const N: usize> From<[u8; N]> for ByteArrayB64<N> {
+    fn from(bytes: [u8; N]) -> Self {
+        ByteArrayB64(bytes)
+    }
+}
+
+impl<const N: usize> From<ByteArray<N>> for ByteArrayB64<N> {
+    fn from(v: ByteArray<N>) -> Self {
+        ByteArrayB64(v.into_array())
+    }
+}
+
+impl<const N: usize> TryFrom<&[u8]> for ByteArrayB64<N> {
+    type Error = core::array::TryFromSliceError;
+
+    fn try_from(s: &[u8]) -> Result<Self, Self::Error> {
+        Ok(ByteArrayB64(s.try_into()?))
+    }
+}
+
+impl<const N: usize> TryFrom<Vec<u8>> for ByteArrayB64<N> {
+    type Error = Vec<u8>;
+
+    fn try_from(s: Vec<u8>) -> Result<Self, Self::Error> {
+        Ok(ByteArrayB64(s.try_into()?))
+    }
+}
+
 impl<'a> From<&'a [u8]> for BytesB64<'a> {
     fn from(s: &'a [u8]) -> Self {
         BytesB64(Cow::Borrowed(s))
     }
 }
 
-/// Implements `From<Vec<u8>>` for `BytesB64` to allow easy conversion from a byte vector.
 impl From<Vec<u8>> for BytesB64<'_> {
     fn from(v: Vec<u8>) -> Self {
         BytesB64(Cow::Owned(v))
     }
 }
 
-/// Implements `From<ByteBuf>` for `BytesB64` to allow easy conversion from a `serde_bytes::ByteBuf`.
 impl<'a> From<&'a ByteBuf> for BytesB64<'a> {
     fn from(v: &'a ByteBuf) -> Self {
         BytesB64(Cow::Borrowed(v.as_ref()))
     }
 }
 
-/// Implements `From<&'a ByteArray<N>>` for `BytesB64`
 impl<'a, const N: usize> From<&'a ByteArray<N>> for BytesB64<'a> {
     fn from(v: &'a ByteArray<N>) -> Self {
         BytesB64(Cow::Borrowed(v.as_ref()))
     }
 }
 
-/// Implements `From<Bytes<'a>>` for `BytesB64<'a>` to allow easy conversion from a `serde_bytes::Bytes<'a>`.
 impl<'a> From<&'a Bytes> for BytesB64<'a> {
     fn from(v: &'a Bytes) -> Self {
         BytesB64(Cow::Borrowed(v))
     }
 }
 
-/// Implements `From<&'a ByteBufB64>` for `BytesB64`
 impl<'a> From<&'a ByteBufB64> for BytesB64<'a> {
     fn from(v: &'a ByteBufB64) -> Self {
         BytesB64(Cow::Borrowed(v.0.as_ref()))
     }
 }
 
-/// Implements `From<&'a ByteArrayB64<N>>` for `BytesB64`
 impl<'a, const N: usize> From<&'a ByteArrayB64<N>> for BytesB64<'a> {
     fn from(v: &'a ByteArrayB64<N>) -> Self {
         BytesB64(Cow::Borrowed(v.0.as_ref()))
     }
 }
 
-/// Implements `FromStr` for `BytesB64` to allow easy conversion from a Base64URL encoded string.
-impl FromStr for BytesB64<'_> {
-    type Err = base64::DecodeError;
+impl FromStr for ByteBufB64 {
+    type Err = DecodeError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let v = try_from_base64(s)?;
-        Ok(BytesB64(Cow::Owned(v)))
+        try_from_base64(s).map(ByteBufB64)
     }
 }
 
-/// Implements `From<&str>` for `BytesB64` to allow easy conversion from a Base64URL encoded string.
-impl TryFrom<&str> for BytesB64<'_> {
-    type Error = base64::DecodeError;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        BytesB64::from_str(s)
+impl<const N: usize> FromStr for ByteArrayB64<N> {
+    type Err = DecodeError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        try_from_base64_array::<N>(s).map(ByteArrayB64)
     }
 }
 
-fn try_from_base64(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
+impl FromStr for BytesB64<'_> {
+    type Err = DecodeError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        try_from_base64(s).map(|v| BytesB64(Cow::Owned(v)))
+    }
+}
+
+fn prepare_base64(s: &str) -> Result<(&str, &'static GeneralPurpose), DecodeError> {
     // Accept both the prefixed (`b64:...`) and bare forms for backward compatibility.
     let s = s.strip_prefix(B64_PREFIX).unwrap_or(s);
     let v = s.trim_end_matches('=');
@@ -651,61 +519,75 @@ fn try_from_base64(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
         _ => 0,
     };
     if s.len() - v.len() > max_padding {
-        return Err(base64::DecodeError::InvalidPadding);
+        return Err(DecodeError::InvalidPadding);
     }
-    if v.contains(['+', '/']) {
-        BASE64_STANDARD_NO_PAD.decode(v)
+    let engine = if v.contains(['+', '/']) {
+        &BASE64_STANDARD_NO_PAD
     } else {
-        BASE64_URL_SAFE_NO_PAD.decode(v)
-    }
+        &BASE64_URL_SAFE_NO_PAD
+    };
+    Ok((v, engine))
 }
 
-/// Implements `serde::Serialize` for `BytesB64`.
-/// Uses Base64URL encoding for human-readable formats and raw bytes for binary formats.
-impl serde::Serialize for BytesB64<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() {
-            serializer.collect_str(self)
-        } else {
-            serializer.serialize_bytes(self.0.as_ref())
+fn try_from_base64(s: &str) -> Result<Vec<u8>, DecodeError> {
+    let (v, engine) = prepare_base64(s)?;
+    engine.decode(v)
+}
+
+/// Decodes a Base64 string directly into a fixed-size stack array without heap
+/// allocation on the valid length path.
+fn try_from_base64_array<const N: usize>(s: &str) -> Result<[u8; N], DecodeError> {
+    let (v, engine) = prepare_base64(s)?;
+    let rem = v.len() % 4;
+    if rem == 1 {
+        return Err(DecodeError::InvalidLength(v.len()));
+    }
+    let decoded_len = (v.len() / 4) * 3 + rem.saturating_sub(1);
+    if decoded_len != N {
+        // Validate characters first so invalid bytes report InvalidByte as before.
+        let decoded = engine.decode(v)?;
+        return Err(DecodeError::InvalidLength(decoded.len()));
+    }
+
+    let mut out = [0u8; N];
+    let full_in = v.len() - rem;
+    let full_out = (full_in / 4) * 3;
+    if full_in > 0 {
+        engine
+            .decode_slice(&v.as_bytes()[..full_in], &mut out[..full_out])
+            .map_err(unwrap_decode_slice_err)?;
+    }
+    if rem > 0 {
+        let mut tail = [0u8; 3];
+        engine
+            .decode_slice(&v.as_bytes()[full_in..], &mut tail)
+            .map_err(|err| match unwrap_decode_slice_err(err) {
+                DecodeError::InvalidByte(idx, byte) => {
+                    DecodeError::InvalidByte(full_in + idx, byte)
+                }
+                DecodeError::InvalidLength(len) => DecodeError::InvalidLength(full_in + len),
+                other => other,
+            })?;
+        out[full_out..].copy_from_slice(&tail[..rem - 1]);
+    }
+    Ok(out)
+}
+
+fn unwrap_decode_slice_err(err: DecodeSliceError) -> DecodeError {
+    match err {
+        DecodeSliceError::DecodeError(e) => e,
+        DecodeSliceError::OutputSliceTooSmall => {
+            unreachable!("buffer sized for exact decoded blocks")
         }
     }
 }
 
-/// Implements `serde::Deserialize` for `BytesB64`.
-/// Handles both Base64URL encoded strings (for human-readable formats) and raw bytes (for binary formats).
 impl<'de> serde::Deserialize<'de> for BytesB64<'_> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         ByteBufB64::deserialize(deserializer).map(|bytes| Self::from_vec(bytes.into_vec()))
     }
 }
 
-/// Implements `serde::Serialize` for `ByteBufB64`.
-/// Uses Base64URL encoding for human-readable formats and raw bytes for binary formats.
-impl serde::Serialize for ByteBufB64 {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() {
-            serializer.collect_str(self)
-        } else {
-            serializer.serialize_bytes(&self.0)
-        }
-    }
-}
-
-/// Implements `serde::Serialize` for `ByteArrayB64<N>`.
-/// Uses Base64URL encoding for human-readable formats and raw bytes for binary formats.
-impl<const N: usize> serde::Serialize for ByteArrayB64<N> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() {
-            serializer.collect_str(self)
-        } else {
-            serializer.serialize_bytes(&self.0)
-        }
-    }
-}
-
-/// Implements `serde::Deserialize` for `ByteBufB64`.
-/// Handles both Base64URL encoded strings (for human-readable formats) and raw bytes (for binary formats).
 impl<'de> serde::Deserialize<'de> for ByteBufB64 {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if deserializer.is_human_readable() {
@@ -716,8 +598,6 @@ impl<'de> serde::Deserialize<'de> for ByteBufB64 {
     }
 }
 
-/// Implements `serde::Deserialize` for `ByteArrayB64<N>`.
-/// Handles both Base64URL encoded strings (for human-readable formats) and raw bytes (for binary formats).
 impl<'de, const N: usize> serde::Deserialize<'de> for ByteArrayB64<N> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if deserializer.is_human_readable() {
@@ -734,7 +614,6 @@ mod deserialize {
     use core::str::FromStr;
     use serde::de::Error;
 
-    /// Visitor for deserializing `ByteBufB64` from various formats.
     pub(super) struct ByteBufB64Visitor;
 
     impl<'de> serde::de::Visitor<'de> for ByteBufB64Visitor {
@@ -744,54 +623,31 @@ mod deserialize {
             formatter.write_str("bytes or string")
         }
 
-        /// Deserializes a Base64URL encoded string into a `ByteBufB64`.
-        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
             ByteBufB64::from_str(v).map_err(E::custom)
         }
 
-        fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            ByteBufB64::from_str(&v).map_err(E::custom)
-        }
-
-        /// Deserializes a byte slice into a `ByteBufB64`.
-        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
             Ok(ByteBufB64(v.to_vec()))
         }
 
-        /// Deserializes a byte vector into a `ByteBufB64`.
-        fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
+        fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
             Ok(ByteBufB64(v))
         }
 
-        /// Deserializes a sequence of bytes into a `ByteBufB64`.
-        fn visit_seq<V>(self, mut v: V) -> Result<Self::Value, V::Error>
-        where
-            V: serde::de::SeqAccess<'de>,
-        {
+        fn visit_seq<V: serde::de::SeqAccess<'de>>(
+            self,
+            mut v: V,
+        ) -> Result<Self::Value, V::Error> {
             let len = core::cmp::min(v.size_hint().unwrap_or(0), 4096);
             let mut bytes = Vec::with_capacity(len);
-
             while let Some(b) = v.next_element()? {
                 bytes.push(b);
             }
-
             Ok(ByteBufB64(bytes))
         }
     }
 
-    /// Visitor for deserializing `ByteArrayB64<N>` from various formats.
     pub(super) struct ByteArrayB64Visitor<const N: usize>;
 
     impl<'de, const N: usize> serde::de::Visitor<'de> for ByteArrayB64Visitor<N> {
@@ -801,51 +657,27 @@ mod deserialize {
             formatter.write_str("bytes or string")
         }
 
-        /// Deserializes a Base64URL encoded string into a `ByteArrayB64<N>`.
-        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
             ByteArrayB64::from_str(v).map_err(E::custom)
         }
 
-        fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            ByteArrayB64::from_str(&v).map_err(E::custom)
-        }
-
-        /// Deserializes a byte slice into a `ByteArrayB64<N>`.
-        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            if v.len() != N {
-                return Err(E::invalid_length(v.len(), &self));
-            }
-            let mut bytes = [0u8; N];
-            bytes.copy_from_slice(v);
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            let bytes: [u8; N] = v
+                .try_into()
+                .map_err(|_| E::invalid_length(v.len(), &self))?;
             Ok(ByteArrayB64(bytes))
         }
 
-        /// Deserializes a byte vector into a `ByteBufB64`.
-        fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            if v.len() != N {
-                return Err(E::invalid_length(v.len(), &self));
-            }
-
-            Ok(ByteArrayB64(v.try_into().unwrap()))
+        fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+            let len = v.len();
+            let bytes: [u8; N] = v.try_into().map_err(|_| E::invalid_length(len, &self))?;
+            Ok(ByteArrayB64(bytes))
         }
 
-        /// Deserializes a sequence of bytes into a `ByteArrayB64<N>`.
-        fn visit_seq<V>(self, mut seq: V) -> Result<Self::Value, V::Error>
-        where
-            V: serde::de::SeqAccess<'de>,
-        {
+        fn visit_seq<V: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: V,
+        ) -> Result<Self::Value, V::Error> {
             let mut bytes = [0; N];
 
             for (idx, byte) in bytes.iter_mut().enumerate() {
@@ -854,8 +686,7 @@ mod deserialize {
                     .ok_or_else(|| V::Error::invalid_length(idx, &self))?;
             }
 
-            // If there are extra elements, report an error for clearer diagnostics.
-            if let Some(_extra) = seq.next_element::<serde::de::IgnoredAny>()? {
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
                 return Err(V::Error::invalid_length(N + 1, &self));
             }
 
@@ -1344,5 +1175,29 @@ mod tests {
             value
         );
         assert!(cbor_from_slice::<ByteArrayB64<3>>(&indefinite).is_err());
+    }
+
+    #[test]
+    fn bytearray_stack_decode_covers_all_remainders_and_errors() {
+        assert_eq!(ByteArrayB64::<0>::from_str("").unwrap().0, [0u8; 0]);
+        assert_eq!(ByteArrayB64::<1>::from_str("AQ==").unwrap().0, [1]);
+        assert_eq!(ByteArrayB64::<2>::from_str("AQI").unwrap().0, [1, 2]);
+        assert_eq!(ByteArrayB64::<3>::from_str("AQID").unwrap().0, [1, 2, 3]);
+        assert_eq!(
+            ByteArrayB64::<4>::from_str("AQIDBA").unwrap().0,
+            [1, 2, 3, 4]
+        );
+        let digest = [0xab; 32];
+        let encoded = BASE64_URL_SAFE_NO_PAD.encode(digest);
+        assert_eq!(ByteArrayB64::<32>::from_str(&encoded).unwrap().0, digest);
+        // Invalid byte in tail block reports its absolute offset.
+        assert_eq!(
+            ByteArrayB64::<4>::from_str("AQIDB!").unwrap_err(),
+            base64::DecodeError::InvalidByte(5, b'!')
+        );
+        assert_eq!(
+            ByteArrayB64::<1>::from_str("A").unwrap_err(),
+            base64::DecodeError::InvalidLength(1)
+        );
     }
 }
