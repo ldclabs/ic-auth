@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import { assert, describe, it } from 'vitest'
 import { compareBytes, deterministicEncode } from './cbor.js'
@@ -49,6 +50,19 @@ describe('cbor', () => {
     assert.equal(compareBytes(new Uint8Array([0]), new Uint8Array()), 1)
     assert.equal(compareBytes(new Uint8Array(), new Uint8Array([0])), -1)
     assert.equal(compareBytes(new Uint8Array([0, 0]), new Uint8Array([0])), 1)
+
+    // cross-realm Uint8Array values work while non-Uint8Array views are rejected
+    const foreign: Uint8Array = runInNewContext('Uint8Array.of(1, 2, 3)')
+    assert.equal(compareBytes(foreign, bytes), 0)
+    assert.equal(compareBytes(foreign, new Uint8Array([1, 2, 4])), -1)
+    assert.throws(
+      () => compareBytes(new Uint16Array([1, 2]) as any, bytes),
+      /invalid arguments/
+    )
+    assert.throws(
+      () => compareBytes(new DataView(new ArrayBuffer(2)) as any, bytes),
+      /invalid arguments/
+    )
   })
 
   it('deterministicEncode', () => {

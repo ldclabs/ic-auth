@@ -40,17 +40,25 @@ const BLS_SIG_CACHE_DOMAIN: &[u8] = b"ic-auth-bls-sig";
 const SUBNET_DELEGATION_CACHE_DOMAIN: &[u8] = b"ic-auth-subnet-delegation";
 const DER_KEY_LEN: usize = DER_PREFIX.len() + KEY_LENGTH;
 
+pub(crate) fn needs_owned_cbor_storage(err: &str) -> bool {
+    err.contains("invalid type: byte array, expected a borrowed byte array")
+}
+
 // ic-certification can borrow contiguous byte strings only. Retry decoding
-// with owned storage for chunked CBOR. Verification runs exactly once.
+// with owned storage only when a chunked CBOR byte string prevented borrowing
+// (avoiding double-decoding malformed CBOR). Verification runs exactly once.
 macro_rules! with_cbor_storage {
     ($decode:ident($bytes:expr), |$value:ident| $verify:block) => {{
         let bytes = $bytes;
         match $decode::<&[u8]>(bytes) {
             Ok($value) => $verify,
-            Err(_) => {
-                let $value = $decode::<Vec<u8>>(bytes)?;
-                $verify
+            Err(err) if $crate::certificate_verification::needs_owned_cbor_storage(&err) => {
+                match $decode::<Vec<u8>>(bytes) {
+                    Ok($value) => $verify,
+                    Err(err) => Err(err),
+                }
             }
+            Err(err) => Err(err),
         }
     }};
 }
@@ -705,6 +713,9 @@ mod tests {
         // Replace the byte string "time" with two chunks of the same label.
         let i = encoded.windows(5).position(|w| w == b"\x44time").unwrap();
         encoded.splice(i..i + 5, *b"\x5f\x42ti\x42me\xff");
+        assert!(needs_owned_cbor_storage(
+            &decode_certificate::<&[u8]>(encoded).unwrap_err()
+        ));
         let verify =
             |root: &[u8]| verify_certificate(&cert, id.as_slice(), root, TestSubnet::NOW_NS, 0);
         verify(&subnet.root_key_der()).unwrap();
@@ -712,6 +723,48 @@ mod tests {
             verify(&der_encode(&test_private_key(3))).unwrap_err(),
             "certificate signature verification failed"
         );
+    }
+
+    #[test]
+    fn malformed_cbor_is_not_decoded_twice() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counting_decode<'de, S: AsRef<[u8]>>(
+            bytes: &'de [u8],
+        ) -> Result<ic_certification::certificate::Certificate<S>, String>
+        where
+            ic_certification::certificate::Certificate<S>: Deserialize<'de>,
+        {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            decode_certificate(bytes)
+        }
+
+        // Missing self-describing tag, invalid CBOR syntax, wrong field type
+        // (integer instead of byte string), and trailing bytes.
+        let wrong_type = [
+            0xd9, 0xd9, 0xf7, 0xa2, 0x64, b't', b'r', b'e', b'e', 0x81, 0x00, 0x69, b's', b'i',
+            b'g', b'n', b'a', b't', b'u', b'r', b'e', 0x01,
+        ];
+        let mut with_trailing = tagged_cbor(&Certificate {
+            tree: empty(),
+            signature: vec![],
+            delegation: None,
+        });
+        with_trailing.push(0x00);
+
+        for malformed in [
+            &[][..],
+            &[0xd9, 0xd9, 0xf7, 0xff],
+            &wrong_type,
+            &with_trailing,
+        ] {
+            CALLS.store(0, Ordering::Relaxed);
+            let res: Result<(), String> =
+                with_cbor_storage!(counting_decode(malformed), |_c| { Ok(()) });
+            assert!(res.is_err());
+            assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[test]

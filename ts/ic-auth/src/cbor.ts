@@ -36,6 +36,14 @@ export function deterministicEncode(data: unknown): Uint8Array {
   return encode(data, deterministicOptions)
 }
 
+function isUint8Array(value: unknown): value is Uint8Array {
+  return (
+    value instanceof Uint8Array ||
+    (ArrayBuffer.isView(value) &&
+      Object.prototype.toString.call(value) === '[object Uint8Array]')
+  )
+}
+
 /**
  * Compares two byte arrays in lexicographic order.
  *
@@ -43,7 +51,7 @@ export function deterministicEncode(data: unknown): Uint8Array {
  * deterministic CBOR map keys.
  */
 export function compareBytes(a: Uint8Array, b: Uint8Array): number {
-  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) {
+  if (!isUint8Array(a) || !isUint8Array(b)) {
     throw new Error('ic-auth: compareBytes: invalid arguments')
   }
 
