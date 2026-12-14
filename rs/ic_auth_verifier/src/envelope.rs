@@ -1632,10 +1632,37 @@ mod tests {
             certificate: serde_bytes::ByteBuf,
             tree: ic_certification::HashTree,
         }
-        let first_signature = tagged(&CanisterSignature {
+        let mut signature = CanisterSignature {
             certificate: tagged(&certificate).into(),
             tree: sig_tree,
-        });
+        };
+        let first_signature = tagged(&signature);
+        // Encoding a label as two CBOR chunks leaves the signed tree unchanged.
+        let replace = |mut bytes: Vec<u8>, label: &[u8], chunks: &[u8]| {
+            let i = bytes.windows(label.len()).position(|w| w == label).unwrap();
+            bytes.splice(i..i + label.len(), chunks.iter().copied());
+            bytes
+        };
+        signature.certificate =
+            replace(tagged(&certificate), b"\x44time", b"\x5f\x42ti\x42me\xff").into();
+        assert_eq!(
+            crate::parse_certificate_cbor(&signature.certificate).unwrap(),
+            certificate
+        );
+        for sig in [
+            tagged(&signature),
+            replace(first_signature.clone(), b"\x43sig", b"\x5f\x41s\x42ig\xff"),
+        ] {
+            crate::verify_canister_sig(
+                &delegation_signed_message(&first),
+                &sig,
+                &canister_key.to_der(),
+                &root_der,
+                now_ms as u128 * 1_000_000,
+                Some(0),
+            )
+            .unwrap();
+        }
         let second = DelegationCompact {
             pubkey: session.public_key().unwrap().into(),
             expiration,

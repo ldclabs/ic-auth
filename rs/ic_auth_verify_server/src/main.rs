@@ -207,9 +207,8 @@ async fn verify_with_limit(
     limiter: &VerifyLimiter,
     certificate_time_offset_ns: u128,
 ) -> Result<VerifyOutput, VerifyError> {
-    // Reject malformed CBOR and digest mismatches before consuming a queue or CPU slot.
-    let signed_envelope = decode_and_precheck(&req)?;
-
+    // Queue only the encoded envelope. Decode it on the blocking worker
+    // so even a full queue cannot force CBOR parsing on the async runtime.
     let queue_permit = limiter.in_flight.clone().try_acquire_owned().map_err(|_| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -227,12 +226,7 @@ async fn verify_with_limit(
         // disconnects and drops its waiting future.
         let _queue_permit = queue_permit;
         let _slot_permit = slot_permit;
-        verify_envelope(
-            signed_envelope,
-            req.expect_target,
-            req.expect_digest,
-            certificate_time_offset_ns,
-        )
+        verify_request(req, certificate_time_offset_ns)
     })
     .await
     .map_err(|err| {
@@ -244,7 +238,10 @@ async fn verify_with_limit(
     })?
 }
 
-fn decode_and_precheck(req: &VerifyInput) -> Result<SignedEnvelope, VerifyError> {
+fn verify_request(
+    req: VerifyInput,
+    certificate_time_offset_ns: u128,
+) -> Result<VerifyOutput, VerifyError> {
     let signed_envelope: SignedEnvelope =
         cbor_from_slice(req.signed_envelope.as_slice()).map_err(|err| {
             (
@@ -252,36 +249,12 @@ fn decode_and_precheck(req: &VerifyInput) -> Result<SignedEnvelope, VerifyError>
                 format!("failed to decode signed_envelope CBOR: {err}"),
             )
         })?;
-    match (signed_envelope.digest.as_ref(), req.expect_digest.as_ref()) {
-        (Some(digest), Some(expect)) if digest.as_slice() != expect.as_slice() => {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                "Content digest does not match".to_string(),
-            ));
-        }
-        (None, None) => {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                "No content digest provided for verification".to_string(),
-            ));
-        }
-        _ => {}
-    }
-    Ok(signed_envelope)
-}
-
-fn verify_envelope(
-    signed_envelope: SignedEnvelope,
-    expect_target: Option<Principal>,
-    expect_digest: Option<ByteArrayB64<32>>,
-    certificate_time_offset_ns: u128,
-) -> Result<VerifyOutput, VerifyError> {
     // Read time when verification starts, after any wait for a CPU slot.
     let permissions = signed_envelope
         .verify_with_certificate_time_offset(
             unix_ms(),
-            expect_target,
-            expect_digest.as_ref().map(|d| d.as_slice()),
+            req.expect_target,
+            req.expect_digest.as_ref().map(|d| d.as_slice()),
             certificate_time_offset_ns,
         )
         .map_err(|err| (StatusCode::UNAUTHORIZED, err))?;
@@ -630,14 +603,18 @@ mod tests {
                 .await
                 .is_err()
         );
-        // Once in-flight capacity is full, additional requests are shed immediately.
-        assert_eq!(
-            verify_with_limit(input, &limiter, MAX_CERT_TIME_OFFSET_NS)
-                .await
-                .unwrap_err()
-                .0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        // Once full, shed requests before even decoding the inner envelope.
+        let bad = VerifyInput {
+            signed_envelope: vec![0xff].into(),
+            expect_target: None,
+            expect_digest: None,
+        };
+        for request in [input, bad.clone()] {
+            assert!(matches!(
+                verify_with_limit(request, &limiter, MAX_CERT_TIME_OFFSET_NS).await,
+                Err((StatusCode::SERVICE_UNAVAILABLE, _))
+            ));
+        }
         assert_eq!(
             get_information(HeaderMap::new())
                 .await
@@ -650,11 +627,6 @@ mod tests {
         assert_eq!(pending.await.unwrap().user, user);
         assert_eq!(limiter.slots.available_permits(), 1);
         assert_eq!(limiter.in_flight.available_permits(), 2);
-        let bad = VerifyInput {
-            signed_envelope: vec![0xff].into(),
-            expect_target: None,
-            expect_digest: None,
-        };
         assert!(matches!(
             verify_with_limit(bad, &limiter, MAX_CERT_TIME_OFFSET_NS).await,
             Err((StatusCode::BAD_REQUEST, _))

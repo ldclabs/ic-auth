@@ -124,13 +124,11 @@ function mapIfChanged<T, U>(items: readonly T[], fn: (item: T) => U): U[] {
 }
 
 function toPrincipal(target: Principal | Uint8Array): Principal {
-  return target instanceof Uint8Array
-    ? Principal.fromUint8Array(target)
-    : target
+  return ArrayBuffer.isView(target) ? Principal.fromUint8Array(target) : target
 }
 
 function toTargetBytes(target: Principal | Uint8Array): Uint8Array {
-  return target instanceof Uint8Array ? target : target.toUint8Array()
+  return ArrayBuffer.isView(target) ? target : target.toUint8Array()
 }
 
 /** Converts either full or compact delegation data into full-name form. */

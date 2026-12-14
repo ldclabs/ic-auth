@@ -25,8 +25,9 @@ use ic_certification::{
     certificate::{Certificate, Delegation},
     hash_tree::{HashTreeNode, SubtreeLookupResult},
 };
+use serde::Deserialize;
 use serde_bytes::ByteBuf;
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     asn1::{IC_ROOT_PK_DER_PREFIX as DER_PREFIX, IC_ROOT_PK_LENGTH as KEY_LENGTH},
@@ -38,6 +39,22 @@ pub const IC_STATE_ROOT_DOMAIN_SEPARATOR: &[u8; 14] = b"\x0Dic-state-root";
 const BLS_SIG_CACHE_DOMAIN: &[u8] = b"ic-auth-bls-sig";
 const SUBNET_DELEGATION_CACHE_DOMAIN: &[u8] = b"ic-auth-subnet-delegation";
 const DER_KEY_LEN: usize = DER_PREFIX.len() + KEY_LENGTH;
+
+// ic-certification can borrow contiguous byte strings only. Retry decoding
+// with owned storage for chunked CBOR. Verification runs exactly once.
+macro_rules! with_cbor_storage {
+    ($decode:ident($bytes:expr), |$value:ident| $verify:block) => {{
+        let bytes = $bytes;
+        match $decode::<&[u8]>(bytes) {
+            Ok($value) => $verify,
+            Err(_) => {
+                let $value = $decode::<Vec<u8>>(bytes)?;
+                $verify
+            }
+        }
+    }};
+}
+pub(crate) use with_cbor_storage;
 
 /// Verifies a certificate against `root_public_key`, the DER-encoded IC root
 /// public key.
@@ -116,8 +133,20 @@ fn verify_delegation<S: AsRef<[u8]>>(
         return Ok(cached.public_key_der);
     }
 
-    let cert = parse_certificate_cbor_borrowed(cert_bytes)?;
+    let subnet = with_cbor_storage!(decode_certificate(cert_bytes), |cert| {
+        verify_subnet(&cert, subnet_id, canister_id, root_public_key)
+    })?;
+    let key = subnet.public_key_der;
+    SubnetDelegationCache::global().insert(cache_key, subnet);
+    Ok(key)
+}
 
+fn verify_subnet<S: AsRef<[u8]> + Clone>(
+    cert: &Certificate<S>,
+    subnet_id: &[u8],
+    canister_id: &[u8],
+    root_public_key: &[u8],
+) -> Result<VerifiedSubnet, String> {
     // A delegation may not itself be delegated: the chain is exactly one hop.
     if cert.delegation.is_some() {
         return Err("certificate has too many delegations".to_string());
@@ -128,7 +157,7 @@ fn verify_delegation<S: AsRef<[u8]>>(
 
     // Check cheap tree structure, canister ranges, and subnet public key before
     // running the expensive BLS pairing check.
-    let canister_ranges = extract_canister_ranges(&cert, subnet_id)?;
+    let canister_ranges = extract_canister_ranges(cert, subnet_id)?;
     if !principal_is_within_ranges(&canister_id, &canister_ranges) {
         // This subnet is not authorized to answer for this canister.
         return Err(format!(
@@ -147,17 +176,11 @@ fn verify_delegation<S: AsRef<[u8]>>(
 
     // Only the signature is checked here. A subnet delegation is not reissued
     // on a regular basis, so its `/time` says nothing about freshness.
-    verify_certificate_signature(&cert, root_public_key)?;
-
-    SubnetDelegationCache::global().insert(
-        cache_key,
-        VerifiedSubnet {
-            public_key_der: subnet_key_der,
-            ranges: Arc::from(canister_ranges),
-        },
-    );
-
-    Ok(subnet_key_der)
+    verify_certificate_signature(cert, root_public_key)?;
+    Ok(VerifiedSubnet {
+        public_key_der: subnet_key_der,
+        ranges: Arc::from(canister_ranges),
+    })
 }
 
 fn extract_canister_ranges<S: AsRef<[u8]> + Clone>(
@@ -305,24 +328,21 @@ fn extract_der(buf: &[u8]) -> Result<&[u8], String> {
 
 /// Parses a certificate from its CBOR encoding.
 pub fn parse_certificate_cbor(certificate_cbor: &[u8]) -> Result<OwnedCertificate, String> {
+    decode_certificate(certificate_cbor)
+}
+
+pub(crate) fn decode_certificate<'de, S: AsRef<[u8]>>(
+    certificate_cbor: &'de [u8],
+) -> Result<Certificate<S>, String>
+where
+    Certificate<S>: Deserialize<'de>,
+{
     // 0xd9d9f7 (cf. https://tools.ietf.org/html/rfc7049#section-2.4.5) is the
     // self-describing CBOR tag required to be present by the interface spec.
     let body = certificate_cbor
         .strip_prefix(&[0xd9, 0xd9, 0xf7])
         .ok_or_else(|| "certificate CBOR doesn't have a self-describing tag".to_string())?;
-    cbor_from_slice::<OwnedCertificate>(body)
-        .map_err(|e| format!("failed to parse certificate CBOR: {e}"))
-}
-
-/// Zero-copy borrowed parser for internal certificate verification.
-pub(crate) fn parse_certificate_cbor_borrowed(
-    certificate_cbor: &[u8],
-) -> Result<Certificate<Cow<'_, [u8]>>, String> {
-    let body = certificate_cbor
-        .strip_prefix(&[0xd9, 0xd9, 0xf7])
-        .ok_or_else(|| "certificate CBOR doesn't have a self-describing tag".to_string())?;
-    cbor_from_slice_borrowed::<Certificate<Cow<'_, [u8]>>>(body)
-        .map_err(|e| format!("failed to parse certificate CBOR: {e}"))
+    cbor_from_slice_borrowed(body).map_err(|e| format!("failed to parse certificate CBOR: {e}"))
 }
 
 fn principal_is_within_ranges(principal: &Principal, ranges: &[(Principal, Principal)]) -> bool {
@@ -673,6 +693,25 @@ mod tests {
             )
             .unwrap_or_else(|err| panic!("legacy_layout={legacy_layout}: {err}"));
         }
+    }
+
+    #[test]
+    fn chunked_subnet_certificate_still_checks_the_root_signature() {
+        let subnet = TestSubnet::new();
+        let id = Principal::from_slice(&[1]);
+        let delegation = subnet.delegation_certificate(&[(id, id)], false);
+        let mut cert = subnet.certificate(&delegation);
+        let encoded = &mut cert.delegation.as_mut().unwrap().certificate;
+        // Replace the byte string "time" with two chunks of the same label.
+        let i = encoded.windows(5).position(|w| w == b"\x44time").unwrap();
+        encoded.splice(i..i + 5, *b"\x5f\x42ti\x42me\xff");
+        let verify =
+            |root: &[u8]| verify_certificate(&cert, id.as_slice(), root, TestSubnet::NOW_NS, 0);
+        verify(&subnet.root_key_der()).unwrap();
+        assert_eq!(
+            verify(&der_encode(&test_private_key(3))).unwrap_err(),
+            "certificate signature verification failed"
+        );
     }
 
     #[test]

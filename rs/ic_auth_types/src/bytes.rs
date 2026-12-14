@@ -538,47 +538,16 @@ fn try_from_base64(s: &str) -> Result<Vec<u8>, DecodeError> {
 /// allocation on the valid length path.
 fn try_from_base64_array<const N: usize>(s: &str) -> Result<[u8; N], DecodeError> {
     let (v, engine) = prepare_base64(s)?;
-    let rem = v.len() % 4;
-    if rem == 1 {
-        return Err(DecodeError::InvalidLength(v.len()));
-    }
-    let decoded_len = (v.len() / 4) * 3 + rem.saturating_sub(1);
-    if decoded_len != N {
-        // Validate characters first so invalid bytes report InvalidByte as before.
-        let decoded = engine.decode(v)?;
-        return Err(DecodeError::InvalidLength(decoded.len()));
-    }
-
     let mut out = [0u8; N];
-    let full_in = v.len() - rem;
-    let full_out = (full_in / 4) * 3;
-    if full_in > 0 {
-        engine
-            .decode_slice(&v.as_bytes()[..full_in], &mut out[..full_out])
-            .map_err(unwrap_decode_slice_err)?;
-    }
-    if rem > 0 {
-        let mut tail = [0u8; 3];
-        engine
-            .decode_slice(&v.as_bytes()[full_in..], &mut tail)
-            .map_err(|err| match unwrap_decode_slice_err(err) {
-                DecodeError::InvalidByte(idx, byte) => {
-                    DecodeError::InvalidByte(full_in + idx, byte)
-                }
-                DecodeError::InvalidLength(len) => DecodeError::InvalidLength(full_in + len),
-                other => other,
-            })?;
-        out[full_out..].copy_from_slice(&tail[..rem - 1]);
-    }
-    Ok(out)
-}
-
-fn unwrap_decode_slice_err(err: DecodeSliceError) -> DecodeError {
-    match err {
-        DecodeSliceError::DecodeError(e) => e,
-        DecodeSliceError::OutputSliceTooSmall => {
-            unreachable!("buffer sized for exact decoded blocks")
-        }
+    match engine.decode_slice(v, &mut out) {
+        Ok(len) if len == N => Ok(out),
+        Ok(len) => Err(DecodeError::InvalidLength(len)),
+        Err(DecodeSliceError::DecodeError(err)) => Err(err),
+        // Validate the entire input before reporting its decoded length.
+        Err(DecodeSliceError::OutputSliceTooSmall) => engine
+            .decode(v)?
+            .try_into()
+            .map_err(|v: Vec<u8>| DecodeError::InvalidLength(v.len())),
     }
 }
 
@@ -1199,5 +1168,16 @@ mod tests {
             ByteArrayB64::<1>::from_str("A").unwrap_err(),
             base64::DecodeError::InvalidLength(1)
         );
+    }
+
+    #[test]
+    fn fixed_and_variable_base64_report_the_same_input_errors() {
+        for input in ["AQIDBB", "AQID!", "AQ=DBA", "b64:AQIDBB=="] {
+            assert_eq!(
+                ByteArrayB64::<4>::from_str(input).unwrap_err(),
+                ByteBufB64::from_str(input).unwrap_err(),
+                "{input}"
+            );
+        }
     }
 }

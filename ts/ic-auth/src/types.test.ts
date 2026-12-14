@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm'
 import { Principal } from '@icp-sdk/core/principal'
 import { assert, describe, it } from 'vitest'
 import { decode, deterministicEncode } from './cbor.js'
@@ -72,6 +73,13 @@ describe('types', () => {
     const wire = decode(deterministicEncode(toDelegationCompact(full)))
     assert.deepEqual(wire.t, [])
     assert.deepEqual(toDelegation(wire), full)
+  })
+
+  it('recognizes target bytes from another JavaScript realm', () => {
+    const bytes: Uint8Array = runInNewContext('Uint8Array.of(4)')
+    const compact = { p: pubkey, e: 123, t: [bytes] }
+    assert.equal(toDelegation(compact).targets?.[0].toText(), '2vxsx-fae')
+    assert.strictEqual(toDelegationCompact(compact), compact)
   })
 
   it('converts signed delegation forms', () => {
