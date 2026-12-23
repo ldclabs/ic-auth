@@ -11,8 +11,9 @@ license.workspace = true
 
 [dependencies]
 base64 = { workspace = true }
-candid = { workspace = true }
+candid = { workspace = true, optional = true }
 cbor2 = { workspace = true }
+ic_principal = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 xid = { workspace = true, optional = true }
@@ -22,8 +23,10 @@ hex = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
-default = []
-full = ["xid"]
+default = ["candid"]
+full = ["candid", "xid"]
+# `CandidType` implementations for the shared types.
+candid = ["dep:candid"]
 xid = ["dep:xid"]
 
 [package.metadata.docs.rs]

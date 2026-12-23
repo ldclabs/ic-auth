@@ -3,7 +3,6 @@
 // crate keeps the wire-compatible identifier type and an explicit-state
 // generator locally.
 
-use candid::CandidType;
 use core::{
     fmt::{self, Debug, Display},
     ops::Deref,
@@ -25,7 +24,8 @@ const DEC: [u8; 256] = gen_dec();
 /// XID is a globally unique identifier similar to UUID, but uses a more compact
 /// representation (12 bytes vs 16 bytes) and is lexicographically sortable.
 /// It's represented as a 20-character base32 string when serialized to text.
-#[derive(CandidType, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "candid", derive(candid::CandidType))]
 pub struct Xid(pub [u8; RAW_LEN]);
 
 /// A constant representing an empty XID (all zeros)
@@ -38,7 +38,8 @@ pub const EMPTY_XID: Xid = Xid([0u8; RAW_LEN]);
 /// must have a single allocation history: persist the state returned by
 /// [`Self::allocate`] atomically with the record using the ID, and serialize
 /// concurrent allocations. Reusing an old state can reissue IDs.
-#[derive(CandidType, Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "candid", derive(candid::CandidType))]
 pub struct XidGenerator {
     /// State format version. Currently only version 1 is supported.
     pub profile_version: u8,
@@ -439,7 +440,7 @@ const fn gen_dec() -> [u8; 256] {
 mod tests {
     use super::*;
     use crate::cbor_from_slice;
-    use candid::Principal;
+    use ic_principal::Principal;
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -491,9 +492,13 @@ mod tests {
             let from_json: XidGenerator = serde_json::from_slice(&json).unwrap();
             let cbor = crate::deterministic_cbor_into_vec(&original).unwrap();
             let from_cbor: XidGenerator = cbor_from_slice(&cbor).unwrap();
-            let candid = candid::encode_one(&original).unwrap();
-            let from_candid: XidGenerator = candid::decode_one(&candid).unwrap();
-            for restored in [from_json, from_cbor, from_candid] {
+            #[cfg(feature = "candid")]
+            {
+                let candid = candid::encode_one(&original).unwrap();
+                let from_candid: XidGenerator = candid::decode_one(&candid).unwrap();
+                assert_eq!(from_candid, original);
+            }
+            for restored in [from_json, from_cbor] {
                 assert_eq!(restored, original);
                 assert_eq!(restored.allocate(90), original.allocate(90));
             }
@@ -643,8 +648,11 @@ mod tests {
         assert_eq!(t, t1);
     }
 
+    #[cfg(feature = "candid")]
     #[test]
     fn test_xid_candid_matches_byte_vector() {
+        use candid::CandidType as _;
+
         assert_eq!(Xid::ty(), Vec::<u8>::ty());
 
         for raw in [
@@ -666,6 +674,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "candid")]
     #[test]
     fn test_xid_candid_rejects_invalid_byte_vector_lengths() {
         for len in [0, RAW_LEN - 1, RAW_LEN + 1] {

@@ -8,14 +8,18 @@
 //!
 //! The CBOR helpers wrap [`cbor2`] and provide deterministic RFC 8949 encoding
 //! for values that are signed or hashed. [`cbor_from_slice`] supports
-//! IC/Candid-specific types such as [`candid::Principal`] and rejects trailing
-//! bytes after the decoded value.
+//! IC-specific types such as [`Principal`] and rejects trailing bytes after the
+//! decoded value.
+//!
+//! The default `candid` feature implements `candid::CandidType` for the shared
+//! types. Disable default features to use the Serde formats without depending
+//! on `candid`; the types and their JSON and CBOR encodings are unchanged.
 //!
 //! # Examples
 //!
 //! ```
-//! use candid::Principal;
 //! use ic_auth_types::{ByteBufB64, Delegation, deterministic_cbor_into_vec};
+//! use ic_principal::Principal;
 //!
 //! let delegation = Delegation {
 //!     pubkey: ByteBufB64::from(vec![1, 2, 3]),
@@ -28,7 +32,7 @@
 //! assert!(!bytes.is_empty());
 //! ```
 
-use candid::{CandidType, Principal};
+use ic_principal::Principal;
 use serde::{Deserialize, Serialize};
 
 mod bytes;
@@ -42,7 +46,8 @@ pub use xid::*;
 ///
 /// If key A signs a delegation containing key B, then key B may be used to
 /// authenticate as key A's corresponding principal(s).
-#[derive(CandidType, Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[cfg_attr(feature = "candid", derive(candid::CandidType))]
 pub struct Delegation {
     /// The delegated-to key.
     #[serde(alias = "p")]
@@ -61,7 +66,8 @@ pub struct Delegation {
 }
 
 /// The kinds of requests a [`Delegation`] permits.
-#[derive(CandidType, Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[cfg_attr(feature = "candid", derive(candid::CandidType))]
 pub enum DelegationPermissions {
     /// Only query calls and `read_state` requests are permitted.
     #[serde(rename = "queries")]
@@ -72,7 +78,8 @@ pub enum DelegationPermissions {
 }
 
 /// SignedDelegation is a [`Delegation`] that has been signed by an [`Identity`](https://docs.rs/ic-agent/latest/ic_agent/trait.Identity.html).
-#[derive(CandidType, Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[cfg_attr(feature = "candid", derive(candid::CandidType))]
 pub struct SignedDelegation {
     /// The signed delegation.
     #[serde(alias = "d")]
@@ -82,7 +89,8 @@ pub struct SignedDelegation {
     pub signature: ByteBufB64,
 }
 
-#[derive(CandidType, Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[cfg_attr(feature = "candid", derive(candid::CandidType))]
 pub struct SignInResponse {
     /// The session expiration time in nanoseconds since the UNIX epoch. This is the time at which
     /// the delegation will no longer be valid.
@@ -95,7 +103,8 @@ pub struct SignInResponse {
 
 /// DelegationCompact is a compact representation of a [`Delegation`].
 /// It is used to reduce the size of the delegation when it is serialized.
-#[derive(CandidType, Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[cfg_attr(feature = "candid", derive(candid::CandidType))]
 pub struct DelegationCompact {
     /// The delegated-to key, encoded as `p` in compact JSON/CBOR maps.
     #[serde(rename = "p", alias = "pubkey")]
@@ -116,7 +125,8 @@ pub struct DelegationCompact {
 
 /// SignedDelegationCompact is a compact representation of a [`SignedDelegation`].
 /// It is used to reduce the size of the delegation when it is serialized.
-#[derive(CandidType, Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[cfg_attr(feature = "candid", derive(candid::CandidType))]
 pub struct SignedDelegationCompact {
     /// The compact delegation payload, encoded as `d`.
     #[serde(rename = "d", alias = "delegation")]
@@ -201,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_conversion_and_candid_roundtrips() {
+    fn test_compact_conversion_roundtrips() {
         let delegation = Delegation {
             pubkey: ByteBufB64(vec![1, 2, 3, 4]),
             expiration: 99,
@@ -224,7 +234,20 @@ mod tests {
         assert_eq!(compact_signed.signature, signed.signature);
         let expanded_signed: SignedDelegation = compact_signed.into();
         assert_eq!(expanded_signed, signed);
+    }
 
+    #[cfg(feature = "candid")]
+    #[test]
+    fn test_candid_roundtrips() {
+        let signed = SignedDelegation {
+            delegation: Delegation {
+                pubkey: ByteBufB64(vec![1, 2, 3, 4]),
+                expiration: 99,
+                targets: Some(vec![Principal::management_canister()]),
+                permissions: None,
+            },
+            signature: ByteBufB64(vec![5, 6, 7, 8]),
+        };
         let sign_in = SignInResponse {
             expiration: 123,
             user_key: ByteBufB64(vec![9, 10]),
@@ -239,8 +262,11 @@ mod tests {
         assert_eq!(decoded, signed);
     }
 
+    #[cfg(feature = "candid")]
     #[test]
     fn test_candid_type_metadata_is_available() {
+        use candid::CandidType as _;
+
         let types = [
             Delegation::ty(),
             SignedDelegation::ty(),

@@ -30,8 +30,8 @@ pub fn cbor_from_slice_borrowed<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> R
 
 /// Deserializes exactly one CBOR item from a byte slice.
 ///
-/// Uses typed `cbor2` deserialization, including support for IC/Candid types
-/// such as [`candid::Principal`].
+/// Uses typed `cbor2` deserialization, including support for IC types such as
+/// [`ic_principal::Principal`].
 ///
 /// `bytes` must contain the item and nothing else. `cbor2::from_slice` stops
 /// at the end of the first item and ignores whatever follows, which would let
@@ -76,8 +76,8 @@ pub fn deterministic_cbor_into<T: ?Sized + ser::Serialize, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candid::Principal;
     use cbor2::Value;
+    use ic_principal::Principal;
     use serde::{Deserialize, Serialize, Serializer, ser::Error as _};
 
     struct ToggleSerialize(bool);

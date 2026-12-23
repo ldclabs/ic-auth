@@ -4,7 +4,6 @@ use base64::{
     engine::GeneralPurpose,
     prelude::{BASE64_STANDARD, BASE64_STANDARD_NO_PAD, BASE64_URL_SAFE, BASE64_URL_SAFE_NO_PAD},
 };
-use candid::CandidType;
 use core::{
     convert::TryFrom,
     fmt::{self, Debug, Display},
@@ -54,7 +53,8 @@ pub const B64_PREFIX: &str = "b64:";
 /// let parsed: Example = serde_json::from_str(r#"{"data":"AQIDBA=="}"#).unwrap();
 /// assert_eq!(parsed.data.as_ref(), &[1, 2, 3, 4]);
 /// ```
-#[derive(CandidType, Default, Clone, Eq, Ord, Hash)]
+#[derive(Default, Clone, Eq, Ord, Hash)]
+#[cfg_attr(feature = "candid", derive(candid::CandidType))]
 pub struct ByteBufB64(pub Vec<u8>);
 
 impl ByteBufB64 {
@@ -139,7 +139,8 @@ impl ByteBufB64 {
 /// let parsed: Example = serde_json::from_str(r#"{"data":"AQIDBA=="}"#).unwrap();
 /// assert_eq!(parsed.data.as_ref(), &[1, 2, 3, 4]);
 /// ```
-#[derive(CandidType, Copy, Clone, Eq, Ord, Hash)]
+#[derive(Copy, Clone, Eq, Ord, Hash)]
+#[cfg_attr(feature = "candid", derive(candid::CandidType))]
 pub struct ByteArrayB64<const N: usize>(pub [u8; N]);
 
 impl<const N: usize> ByteArrayB64<N> {
@@ -213,7 +214,8 @@ impl<const N: usize> Default for ByteArrayB64<N> {
 ///
 /// This type mirrors serde_bytes::Bytes (borrow or own) while following the Base64URL
 /// behavior consistent with ByteBufB64 in human-readable formats.
-#[derive(CandidType, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "candid", derive(candid::CandidType))]
 pub struct BytesB64<'a>(pub Cow<'a, [u8]>);
 
 impl<'a> BytesB64<'a> {
@@ -669,7 +671,6 @@ mod tests {
     use super::*;
     use crate::cbor_from_slice;
     use base64::prelude::BASE64_STANDARD;
-    use candid::encode_one;
     use serde::de::Visitor as _;
     use serde::de::value::{Error as ValueError, SeqDeserializer};
     use serde::{Deserialize, Serialize};
@@ -713,9 +714,14 @@ mod tests {
         assert_eq!(data, hex::decode("a26161440102030461624401020304").unwrap());
         let t1: Test = cbor_from_slice(&data[..]).unwrap();
         assert_eq!(t, t1);
+    }
+
+    #[cfg(feature = "candid")]
+    #[test]
+    fn byte_wrappers_share_the_candid_blob_encoding() {
+        use candid::encode_one;
 
         let a = encode_one(vec![1u8, 2, 3, 4]).unwrap();
-        println!("candid: {}", hex::encode(&a));
         assert_eq!(a, encode_one(ByteBuf::from(vec![1, 2, 3, 4])).unwrap());
         assert_eq!(a, encode_one(ByteBufB64::from(vec![1, 2, 3, 4])).unwrap());
         assert_eq!(a, encode_one(ByteArrayB64::from([1, 2, 3, 4])).unwrap());
@@ -973,8 +979,11 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "candid")]
     #[test]
-    fn test_byte_wrapper_candid_metadata_and_empty_formatting() {
+    fn test_byte_wrapper_candid_metadata() {
+        use candid::CandidType as _;
+
         let types = [
             ByteBufB64::ty(),
             ByteArrayB64::<0>::ty(),
@@ -983,7 +992,10 @@ mod tests {
         ];
         assert_eq!(types.len(), 4);
         assert!(types.iter().all(|ty| !format!("{ty:?}").is_empty()));
+    }
 
+    #[test]
+    fn test_byte_wrapper_empty_formatting() {
         let array = ByteArrayB64::<0>::new();
         assert_eq!(array.as_slice(), &[] as &[u8]);
         assert_eq!(array.into_array(), [] as [u8; 0]);
@@ -1130,14 +1142,20 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "candid")]
     #[test]
-    fn fixed_array_decodes_from_candid_and_indefinite_cbor() {
+    fn fixed_array_decodes_from_candid() {
         let value = ByteArrayB64::<4>::from([1, 2, 3, 4]);
         let encoded = candid::encode_one(value).unwrap();
         assert_eq!(
             candid::decode_one::<ByteArrayB64<4>>(&encoded).unwrap(),
             value
         );
+    }
+
+    #[test]
+    fn fixed_array_decodes_from_indefinite_cbor() {
+        let value = ByteArrayB64::<4>::from([1, 2, 3, 4]);
         let indefinite = [0x5f, 0x42, 1, 2, 0x42, 3, 4, 0xff];
         assert_eq!(
             cbor_from_slice::<ByteArrayB64<4>>(&indefinite).unwrap(),
